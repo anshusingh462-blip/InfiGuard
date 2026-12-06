@@ -13,6 +13,9 @@
     <application
         android:name=".InfiGuardApp"
         android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:largeHeap="false"
         android:icon="@mipmap/ic_launcher"
         android:label="InfiGuard"

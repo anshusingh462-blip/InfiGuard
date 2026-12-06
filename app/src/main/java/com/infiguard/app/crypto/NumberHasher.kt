@@ -37,7 +37,7 @@ object NumberHasher {
             password = e164.toByteArray(Charsets.UTF_8),
             salt = PROTOCOL_SALT,
             tCostInIterations = 2,
-            mCostInKibibytes = memoryCostKib,
+            mCostInKibibyte = memoryCostKib,
             parallelism = 1,
             hashLengthInBytes = 32
         )

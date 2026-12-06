@@ -13,6 +13,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.*
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Collections
 import java.util.concurrent.TimeUnit
 
 class NostrRelaySyncWorker(appContext: Context, params: WorkerParameters) : CoroutineWorker(appContext, params) {
@@ -34,6 +35,8 @@ class NostrRelaySyncWorker(appContext: Context, params: WorkerParameters) : Coro
 
     private suspend fun syncWithRelay(relayUrl: String, sinceSec: Long, outboxJsonEvents: List<String>, nowSec: Long) {
         val done = CompletableDeferred<Unit>()
+        val collected = Collections.synchronizedList(mutableListOf<JSONObject>())
+
         val ws = client.newWebSocket(Request.Builder().url(relayUrl).build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 outboxJsonEvents.forEach { webSocket.send("""["EVENT",$it]""") }
@@ -49,19 +52,25 @@ class NostrRelaySyncWorker(appContext: Context, params: WorkerParameters) : Coro
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val arr = runCatching { JSONArray(text) }.getOrNull() ?: return
                 when (arr.optString(0)) {
-                    "EVENT" -> handleIncomingEvent(arr.optJSONObject(2), nowSec)
+                    "EVENT" -> arr.optJSONObject(2)?.let { collected.add(it) }
                     "EOSE" -> { webSocket.close(1000, "Synced"); done.complete(Unit) }
                 }
             }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { done.complete(Unit) }
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                done.complete(Unit)
+            }
         })
         withTimeoutOrNull(8_000L) { done.await() }
         ws.cancel()
+
+        for (event in collected) {
+            handleIncomingEvent(event, nowSec)
+        }
     }
 
-    private fun handleIncomingEvent(event: JSONObject?, nowSec: Long) {
-        val content = runCatching { JSONObject(event?.optString("content") ?: return) }.getOrNull() ?: return
+    private suspend fun handleIncomingEvent(event: JSONObject, nowSec: Long) {
+        val content = runCatching { JSONObject(event.optString("content")) }.getOrNull() ?: return
         when (content.optString("type")) {
             "spam" -> {
                 val report = SignedSpamReport(
