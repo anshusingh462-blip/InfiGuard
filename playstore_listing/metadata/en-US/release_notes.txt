@@ -1,0 +1,1 @@
+v1.0.0: Initial release with decentralized Caller ID, SIM binding, offline phishing scanner, and multi-device support.

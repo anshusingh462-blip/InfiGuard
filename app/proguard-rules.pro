@@ -1,0 +1,2 @@
+-keep class net.zetetic.database.sqlcipher.** { *; }
+-keep class com.lambdapioneer.argon2kt.** { *; }

@@ -1,0 +1,70 @@
+package com.infiguard.app.screening
+
+import android.content.Context
+import android.telecom.Call
+import com.infiguard.app.consensus.CallVerdict
+import com.infiguard.app.consensus.CommunityNameResolver
+import com.infiguard.app.consensus.QuorumEvaluator
+import com.infiguard.app.crypto.NumberHasher
+import com.infiguard.app.data.LocalDb
+import com.infiguard.app.fast.DeliveryContextCache
+import com.infiguard.app.fast.FastNumberIndex
+import com.infiguard.app.fast.FastPrefixGate
+
+object BestInWorldScreeningPipeline {
+    suspend fun evaluate(
+        context: Context,
+        e164: String,
+        callDetails: Call.Details,
+        contactsIndex: LongArray,
+        localBlockIndex: LongArray,
+        prefixGate: FastPrefixGate
+    ): FastCallScreeningService.ScreenResult {
+        val packed = FastNumberIndex.packE164ToLong(e164)
+
+        if (FastNumberIndex.contains(contactsIndex, packed)) {
+            return FastCallScreeningService.ScreenResult(CallVerdict.ALLOW, null, null)
+        }
+        if (FastNumberIndex.contains(localBlockIndex, packed)) {
+            return FastCallScreeningService.ScreenResult(CallVerdict.AUTO_BLOCK, null, "Blocked locally")
+        }
+        if (DeliveryContextCache.isTemporaryDeliveryNumber(packed)) {
+            return FastCallScreeningService.ScreenResult(CallVerdict.ALLOW, "Delivery / Ride Partner", "Matched recent SMS")
+        }
+
+        val cnapName = callDetails.callerDisplayName?.takeIf { it.isNotBlank() }
+        val claimsBank = cnapName?.contains("bank", ignoreCase = true) == true
+        if (claimsBank && !e164.startsWith("+911600")) {
+            return FastCallScreeningService.ScreenResult(CallVerdict.WARN, cnapName, "Warning: Not an official 1600 bank number")
+        }
+
+        if (!prefixGate.mightExist(e164)) {
+            return FastCallScreeningService.ScreenResult(CallVerdict.ALLOW, cnapName, if (cnapName != null) "Network Verified (CNAP)" else null)
+        }
+
+        val numberHash = NumberHasher.hashE164(e164)
+            ?: return FastCallScreeningService.ScreenResult(CallVerdict.ALLOW, cnapName, null)
+
+        val nowSec = System.currentTimeMillis() / 1000L
+        val verdict = QuorumEvaluator.evaluate(false, LocalDb.getPeerVotes(numberHash), nowSec)
+        if (verdict == CallVerdict.AUTO_BLOCK) {
+            LocalDb.queueGuardianAlertAsync(context, "Auto-blocked high-quorum scam", e164)
+            return FastCallScreeningService.ScreenResult(CallVerdict.AUTO_BLOCK, null, "High spam quorum")
+        }
+
+        val ownerName = LocalDb.getSyncedCallerName(numberHash)
+        val communityName = if (cnapName == null && ownerName == null) {
+            CommunityNameResolver.resolveBestName(LocalDb.getCommunityContactTags(numberHash), nowSec)
+        } else null
+
+        val finalName = cnapName ?: ownerName ?: communityName?.displayName
+        val reason = when {
+            verdict == CallVerdict.WARN -> "Suspected Spam"
+            cnapName != null -> "Network Verified (CNAP)"
+            ownerName != null -> "Verified Profile Name"
+            communityName != null -> "Suggested (${communityName.confidenceVotes} peers)"
+            else -> "Unknown Caller"
+        }
+        return FastCallScreeningService.ScreenResult(verdict, finalName, reason)
+    }
+}

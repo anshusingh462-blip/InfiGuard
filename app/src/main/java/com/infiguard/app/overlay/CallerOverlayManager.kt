@@ -1,0 +1,83 @@
+package com.infiguard.app.overlay
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.PixelFormat
+import android.os.Build
+import android.provider.Settings
+import android.view.*
+import android.widget.Button
+import android.widget.TextView
+import com.infiguard.app.R
+import com.infiguard.app.data.LocalDb
+
+object CallerOverlayManager {
+    private var overlayView: View? = null
+
+    fun showScamAlert(context: Context, title: String, message: String) {
+        show(context, "Security Shield", title, isWarning = true, subtitle = message)
+    }
+
+    @SuppressLint("ClickableViewAccessibility", "InflateParams")
+    fun show(context: Context, phoneE164: String, displayName: String, isWarning: Boolean, subtitle: String) {
+        if (!Settings.canDrawOverlays(context)) return
+        dismiss(context)
+
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val view = LayoutInflater.from(context).inflate(R.layout.overlay_caller_card, null)
+
+        view.findViewById<TextView>(R.id.tvCallerName).text = displayName
+        view.findViewById<TextView>(R.id.tvCallerNumber).text = phoneE164
+        view.findViewById<TextView>(R.id.tvCallerSubtitle).text = subtitle
+        view.setBackgroundResource(if (isWarning) R.drawable.bg_overlay_warn else R.drawable.bg_overlay_normal)
+
+        val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            layoutType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = 140
+        }
+
+        var initialY = 0
+        var initialTouchY = 0f
+        view.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> { initialY = params.y; initialTouchY = event.rawY; true }
+                MotionEvent.ACTION_MOVE -> {
+                    params.y = initialY + (event.rawY - initialTouchY).toInt()
+                    wm.updateViewLayout(view, params); true
+                }
+                else -> false
+            }
+        }
+
+        view.findViewById<Button>(R.id.btnDismiss).setOnClickListener { dismiss(context) }
+        view.findViewById<Button>(R.id.btnLocalBlock).setOnClickListener {
+            LocalDb.addLocalBlockAsync(phoneE164)
+            dismiss(context)
+        }
+
+        wm.addView(view, params)
+        overlayView = view
+    }
+
+    fun dismiss(context: Context) {
+        val view = overlayView ?: return
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        runCatching { wm.removeViewImmediate(view) }
+        overlayView = null
+    }
+}

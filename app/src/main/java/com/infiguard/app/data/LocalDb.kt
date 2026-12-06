@@ -1,0 +1,248 @@
+package com.infiguard.app.data
+
+import android.content.Context
+import androidx.room.*
+import androidx.sqlite.db.SupportSQLiteDatabase
+import com.infiguard.app.consensus.ContactTagVote
+import com.infiguard.app.consensus.PeerVote
+import com.infiguard.app.crypto.KeystoreDbKeyManager
+import com.infiguard.app.crypto.NumberHasher
+import com.infiguard.app.crypto.SignedSpamReport
+import com.infiguard.app.fast.FastNumberIndex
+import com.infiguard.app.fast.FastPrefixGate
+import com.infiguard.app.profile.SignedCallerName
+import kotlinx.coroutines.*
+
+@Entity(tableName = "local_user_profile")
+data class LocalProfileEntity(
+    @PrimaryKey val id: Int = 1,
+    val displayName: String,
+    val phoneE164: String,
+    val company: String?,
+    val jobTitle: String?,
+    val email: String?,
+    val avatarLocalUri: String?,
+    val boundSubId: Int?,
+    val boundSlotIndex: Int?,
+    val simFingerprint: String?,
+    val isPhoneVerified: Boolean,
+    val verifiedAt: Long?,
+    val shareNamePublicly: Boolean,
+    val updatedAt: Long
+)
+
+@Entity(tableName = "local_blocklist")
+data class LocalBlockEntity(
+    @PrimaryKey val numberHash: String,
+    val packedE164: Long,
+    val createdAt: Long
+)
+
+@Entity(
+    tableName = "peer_reports",
+    primaryKeys = ["numberHash", "peerPubkey"],
+    indices = [Index("numberHash")]
+)
+data class PeerReportEntity(
+    val numberHash: String,
+    val peerPubkey: String,
+    val category: String,
+    val prefix20: Int,
+    val trustWeight: Double,
+    val reportedAt: Long
+)
+
+@Entity(tableName = "synced_caller_names")
+data class SyncedCallerNameEntity(
+    @PrimaryKey val numberHash: String,
+    val displayName: String,
+    val ownerPubkey: String,
+    val prefix20: Int,
+    val seq: Long,
+    val updatedAt: Long
+)
+
+@Entity(
+    tableName = "community_contact_tags",
+    primaryKeys = ["numberHash", "peerPubkey"],
+    indices = [Index("numberHash")]
+)
+data class CommunityTagEntity(
+    val numberHash: String,
+    val peerPubkey: String,
+    val label: String,
+    val prefix20: Int,
+    val trustScore: Double,
+    val updatedAt: Long
+)
+
+@Entity(tableName = "sync_outbox")
+data class SyncOutboxEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val eventJson: String,
+    val createdAt: Long
+)
+
+data class NameMeta(val ownerPubKey: String, val seq: Long)
+
+@Dao
+interface InfiGuardDao {
+    @Query("SELECT EXISTS(SELECT 1 FROM local_blocklist WHERE numberHash = :hash)")
+    suspend fun isBlocked(hash: String): Boolean
+
+    @Query("SELECT packedE164 FROM local_blocklist")
+    suspend fun getAllBlockedPacked(): List<Long>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertBlock(entity: LocalBlockEntity)
+
+    @Query("SELECT reportedAt AS reportedAtSec, trustWeight AS peerTrustWeight FROM peer_reports WHERE numberHash = :hash")
+    suspend fun getPeerVotes(hash: String): List<PeerVote>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertReport(entity: PeerReportEntity)
+
+    @Query("DELETE FROM peer_reports WHERE reportedAt < :cutoffSec")
+    suspend fun pruneReports(cutoffSec: Long)
+
+    @Query("SELECT displayName FROM synced_caller_names WHERE numberHash = :hash LIMIT 1")
+    suspend fun getSyncedName(hash: String): String?
+
+    @Query("SELECT ownerPubkey AS ownerPubKey, seq FROM synced_caller_names WHERE numberHash = :hash LIMIT 1")
+    suspend fun getNameMeta(hash: String): NameMeta?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSyncedName(entity: SyncedCallerNameEntity)
+
+    @Query("SELECT label, trustScore, updatedAt AS updatedAtSec FROM community_contact_tags WHERE numberHash = :hash")
+    suspend fun getCommunityTags(hash: String): List<ContactTagVote>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertCommunityTag(entity: CommunityTagEntity)
+
+    @Query("SELECT DISTINCT prefix20 FROM peer_reports UNION SELECT DISTINCT prefix20 FROM synced_caller_names UNION SELECT DISTINCT prefix20 FROM community_contact_tags")
+    suspend fun getAllPrefixes(): List<Int>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun saveProfile(profile: LocalProfileEntity)
+
+    @Query("SELECT * FROM local_user_profile WHERE id = 1 LIMIT 1")
+    suspend fun getProfile(): LocalProfileEntity?
+
+    @Query("UPDATE local_user_profile SET isPhoneVerified = 0, simFingerprint = NULL WHERE id = 1")
+    suspend fun invalidateSimBinding()
+
+    @Query("DELETE FROM local_user_profile")
+    suspend fun clearProfile()
+
+    @Insert
+    suspend fun enqueueOutbox(item: SyncOutboxEntity)
+
+    @Query("SELECT * FROM sync_outbox ORDER BY id ASC")
+    suspend fun getOutbox(): List<SyncOutboxEntity>
+
+    @Query("DELETE FROM sync_outbox WHERE id IN (:ids)")
+    suspend fun deleteOutbox(ids: List<Long>)
+}
+
+@Database(
+    entities = [
+        LocalProfileEntity::class, LocalBlockEntity::class, PeerReportEntity::class,
+        SyncedCallerNameEntity::class, CommunityTagEntity::class, SyncOutboxEntity::class
+    ],
+    version = 1,
+    exportSchema = false
+)
+abstract class InfiGuardDatabase : RoomDatabase() {
+    abstract fun dao(): InfiGuardDao
+}
+
+object LocalDb {
+    @Volatile private var db: InfiGuardDatabase? = null
+    @Volatile var prefixGate: FastPrefixGate = FastPrefixGate()
+        private set
+    @Volatile var localBlockIndex: LongArray = LongArray(0)
+        private set
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    fun init(context: Context) {
+        if (db != null) return
+        synchronized(this) {
+            if (db != null) return
+            val factory = KeystoreDbKeyManager.getSqlCipherFactory(context)
+            db = Room.databaseBuilder(context.applicationContext, InfiGuardDatabase::class.java, "infiguard_vault.db")
+                .openHelperFactory(factory)
+                .addCallback(object : RoomDatabase.Callback() {
+                    override fun onOpen(db: SupportSQLiteDatabase) {
+                        db.execSQL("PRAGMA journal_mode=WAL;")
+                        db.execSQL("PRAGMA synchronous=NORMAL;")
+                        db.execSQL("PRAGMA temp_store=MEMORY;")
+                    }
+                })
+                .build()
+        }
+    }
+
+    private fun dao(): InfiGuardDao = checkNotNull(db) { "LocalDb.init() not called" }.dao()
+
+    suspend fun getProfile() = dao().getProfile()
+    suspend fun saveProfile(profile: LocalProfileEntity) = dao().saveProfile(profile)
+    suspend fun invalidateSimBinding() = dao().invalidateSimBinding()
+    suspend fun clearLocalProfileAndInvalidateSim() = dao().clearProfile()
+    suspend fun getPeerVotes(hash: String) = dao().getPeerVotes(hash)
+    suspend fun getSyncedCallerName(hash: String) = dao().getSyncedName(hash)
+    suspend fun getExistingNameMeta(hash: String) = dao().getNameMeta(hash)
+    suspend fun getCommunityContactTags(hash: String) = dao().getCommunityTags(hash)
+
+    fun addLocalBlockAsync(e164: String) {
+        ioScope.launch {
+            val hash = NumberHasher.hashE164(e164) ?: return@launch
+            val packed = FastNumberIndex.packE164ToLong(e164)
+            dao().insertBlock(LocalBlockEntity(hash, packed, System.currentTimeMillis() / 1000L))
+            rebuildBlockIndex()
+        }
+    }
+
+    suspend fun rebuildBlockIndex() {
+        localBlockIndex = dao().getAllBlockedPacked().sorted().toLongArray()
+    }
+
+    suspend fun rebuildPrefixGate() {
+        val gate = FastPrefixGate()
+        dao().getAllPrefixes().forEach { gate.add(it) }
+        prefixGate = gate
+    }
+
+    fun insertVerifiedSpamReport(report: SignedSpamReport, prefix20: Int) {
+        ioScope.launch {
+            dao().insertReport(
+                PeerReportEntity(report.numberHash, report.pubKeyHex, report.category, prefix20, 0.5, report.timestampSec)
+            )
+        }
+    }
+
+    fun upsertSyncedCallerName(claim: SignedCallerName, prefix20: Int) {
+        ioScope.launch {
+            dao().upsertSyncedName(
+                SyncedCallerNameEntity(claim.numberHash, claim.displayName, claim.pubKeyHex, prefix20, claim.seq, claim.timestampSec)
+            )
+        }
+    }
+
+    suspend fun insertCommunityTagLocal(entity: CommunityTagEntity) = dao().insertCommunityTag(entity)
+    suspend fun enqueueOutboxJson(json: String, nowSec: Long) = dao().enqueueOutbox(SyncOutboxEntity(eventJson = json, createdAt = nowSec))
+    suspend fun pruneExpiredReports(cutoffSec: Long) = dao().pruneReports(cutoffSec)
+
+    suspend fun drainOutboxEvents(): List<String> {
+        val items = dao().getOutbox()
+        if (items.isNotEmpty()) dao().deleteOutbox(items.map { it.id })
+        return items.map { it.eventJson }
+    }
+
+    fun queueGuardianAlertAsync(context: Context, reason: String, e164: String) {
+        ioScope.launch { /* Enqueue E2EE guardian alert when paired */ }
+    }
+
+    fun getLastSyncTimestamp(): Long = 0L
+    fun setLastSyncTimestamp(ts: Long) {}
+}

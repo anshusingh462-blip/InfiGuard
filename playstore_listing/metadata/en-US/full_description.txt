@@ -1,0 +1,10 @@
+InfiGuard protects your Android phone and tablet from spam calls, phishing links, and fraud—without uploading your contacts or tracking you on central servers.
+
+KEY FEATURES
+• Instant Call Screening: Blocks known spam and telemarketers in under a millisecond using local memory-mapped filters.
+• Privacy-First Caller ID: Displays carrier CNAP names, SIM-verified caller names, and opt-in community suggestions.
+• After-Call Smart Suggestions: Block, report spam, save contacts, or suggest a caller name in one tap after a call ends.
+• SIM Binding & Loopback OTP: Cryptographically binds your verified display name to your active SIM card.
+• Offline Phishing & QR Scanner: Scans suspicious links, screenshots, and payment QRs completely on-device via ML Kit.
+• USSD Call-Forwarding Guard: Warns before dangerous call-forwarding codes (*21*, *401*) execute.
+• Optimized for Low-RAM Devices: Lightweight footprint with R8 shrinking and adaptive memory usage.
