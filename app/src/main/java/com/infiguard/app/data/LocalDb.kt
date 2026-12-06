@@ -175,7 +175,7 @@ interface InfiGuardDao {
     @Insert
     suspend fun insertCallHistory(item: CallHistoryEntity)
 
-    @Query("SELECT * FROM call_history_local ORDER BY timestampSec DESC LIMIT 30")
+    @Query("SELECT * FROM call_history_local ORDER BY timestampSec DESC LIMIT 100")
     suspend fun getRecentCalls(): List<CallHistoryEntity>
 
     @Query("DELETE FROM call_history_local")
@@ -344,12 +344,13 @@ object LocalDb {
     }
 
     suspend fun upsertSyncedCallerNameNow(claim: SignedCallerName, prefix20: Int) {
+        prefixGate.add(prefix20)
         dao().upsertSyncedName(
             SyncedCallerNameEntity(claim.numberHash, claim.displayName, claim.verifiedEmail, claim.pubKeyHex, prefix20, claim.seq, claim.timestampSec)
         )
     }
 
-    suspend fun insertCommunityTagLocal(entity: CommunityTagEntity) = dao().insertCommunityTag(entity)
+    suspend fun insertCommunityTagLocal(entity: CommunityTagEntity) { prefixGate.add(entity.prefix20); dao().insertCommunityTag(entity) }
     suspend fun enqueueOutboxJson(json: String, nowSec: Long) = dao().enqueueOutbox(SyncOutboxEntity(eventJson = json, createdAt = nowSec))
     suspend fun pruneExpiredReports(cutoffSec: Long) = dao().pruneReports(cutoffSec)
 

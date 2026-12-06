@@ -34,6 +34,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import com.infiguard.app.ads.PolicySafeAdsManager
+import com.infiguard.app.ads.PopupNativeAd
 import com.infiguard.app.ads.TestBannerAd
 import com.infiguard.app.crypto.KeyManager
 import com.infiguard.app.crypto.NumberHasher
@@ -48,8 +49,10 @@ import com.infiguard.app.screening.CallerSearchResult
 import com.infiguard.app.security.OfflinePhishingGuard
 import com.infiguard.app.security.ScreenshotQrScamScanner
 import com.infiguard.app.sync.ContactBookSyncHelper
+import com.infiguard.app.sync.NostrRelayPool
 import com.infiguard.app.sync.NostrRelaySyncWorker
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -92,6 +95,8 @@ class MainActivity : FragmentActivity() {
                 var selectedTab by remember { mutableIntStateOf(0) }
                 var showContactsDisclosure by remember { mutableStateOf(false) }
                 var showContactSyncConfirm by remember { mutableStateOf(false) }
+                var inspectedCallResult by remember { mutableStateOf<CallerSearchResult?>(null) }
+                var deepSearchPopupResults by remember { mutableStateOf<List<CallerSearchResult>?>(null) }
                 var scanResultText by remember { mutableStateOf<String?>(null) }
                 var statusBanner by remember { mutableStateOf<String?>(null) }
                 var recentCalls by remember { mutableStateOf<List<CallHistoryEntity>>(emptyList()) }
@@ -133,6 +138,37 @@ class MainActivity : FragmentActivity() {
                         val res = ScreenshotQrScamScanner.scanImage(applicationContext, uri)
                         scanResultText = "Risk: ${res.riskLevel}\n" +
                             (if (res.findings.isEmpty()) "No obvious scam indicators." else res.findings.joinToString("\n• ", "• "))
+                    }
+                }
+
+
+                val inspectUnknownNumberWithAd: (String) -> Unit = { phoneE164 ->
+                    if (!isActivated) {
+                        selectedTab = 2
+                        statusBanner = "Please activate InfiGuard in Profile first."
+                    } else {
+                        // Start Nostr lookup in background while rewarded ad plays; reveal only if ad completes
+                        val prefetchJob = scope.async(Dispatchers.IO) {
+                            val targetHash = NumberHasher.normalizeToE164(phoneE164)?.let { NumberHasher.hashE164(it) }
+                            if (targetHash != null) {
+                                NostrRelaySyncWorker.fastSearch(applicationContext, targetHash)
+                            }
+                            CallerSearchEngine.search(phoneE164, bypassHotCache = true).firstOrNull()
+                                ?: CallerSearchResult(phoneE164, "Unknown Number", "No directory match found")
+                        }
+                        PolicySafeAdsManager.showRewardedForDeepSync(
+                            activity = this@MainActivity,
+                            onRewardEarned = {
+                                scope.launch {
+                                    inspectedCallResult = prefetchJob.await()
+                                    statusBanner = "Lookup complete for $phoneE164."
+                                }
+                            },
+                            onAdDismissedWithoutReward = {
+                                prefetchJob.cancel()
+                                statusBanner = "Complete the ad to view caller information."
+                            }
+                        )
                     }
                 }
 
@@ -204,6 +240,58 @@ class MainActivity : FragmentActivity() {
                     )
                 }
 
+
+                if (inspectedCallResult != null) {
+                    val info = inspectedCallResult!!
+                    AlertDialog(
+                        onDismissRequest = { inspectedCallResult = null },
+                        title = { Text("Call Log • Caller Information") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(info.matchedName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                Text("Number: ${info.query}", style = MaterialTheme.typography.bodyMedium)
+                                Text("Status: ${info.statusLabel}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                                if (info.details.isNotBlank()) {
+                                    Text(info.details, style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                PopupNativeAd()
+                            }
+                        },
+                        confirmButton = {
+                            Button(onClick = { inspectedCallResult = null }) { Text("Close") }
+                        }
+                    )
+                }
+
+                if (deepSearchPopupResults != null) {
+                    val results = deepSearchPopupResults!!
+                    AlertDialog(
+                        onDismissRequest = { deepSearchPopupResults = null },
+                        title = { Text("Deep Search Result") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                results.forEach { item ->
+                                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant), shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+                                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                            Text(item.matchedName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                            Text("${item.query} • ${item.statusLabel}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                                            if (item.details.isNotBlank()) {
+                                                Text(item.details, style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                                            }
+                                        }
+                                    }
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                PopupNativeAd()
+                            }
+                        },
+                        confirmButton = {
+                            Button(onClick = { deepSearchPopupResults = null }) { Text("Close") }
+                        }
+                    )
+                }
+
                 if (scanResultText != null) {
                     AlertDialog(
                         onDismissRequest = { scanResultText = null },
@@ -235,6 +323,12 @@ class MainActivity : FragmentActivity() {
                                     label = { Text("Scanner") }
                                 )
                                 NavigationBarItem(
+                                    selected = selectedTab == 3,
+                                    onClick = { selectedTab = 3 },
+                                    icon = { Icon(Icons.Rounded.Call, contentDescription = "Call Log") },
+                                    label = { Text("Call Log") }
+                                )
+                                NavigationBarItem(
                                     selected = selectedTab == 2,
                                     onClick = { selectedTab = 2 },
                                     icon = { Icon(Icons.Rounded.Person, contentDescription = "Profile") },
@@ -252,6 +346,7 @@ class MainActivity : FragmentActivity() {
                                 hasTelephony = hasTelephony,
                                 recentCalls = recentCalls,
                                 statusBanner = statusBanner,
+                                onInspectCall = inspectUnknownNumberWithAd,
                                 onRequestCallScreening = { requestRole(RoleManager.ROLE_CALL_SCREENING) },
                                 onRequestUssdGuard = { requestRole(RoleManager.ROLE_CALL_REDIRECTION) },
                                 onRequestOverlay = {
@@ -267,24 +362,41 @@ class MainActivity : FragmentActivity() {
                                         statusBanner = "Please complete Google Login + Name + SIM Binding first."
                                         return@ShieldAndSearchTab
                                     }
-                                    PolicySafeAdsManager.showRewardedForDeepSync(this@MainActivity) {
-                                        statusBanner = "Searching all InfiGuard registrations on Nostr..."
-                                        scope.launch {
-                                            val synced = withContext(Dispatchers.IO) {
-                                                val targetHash = if (query.count { it.isDigit() } >= 7) {
-                                                    NumberHasher.normalizeToE164(query)?.let { NumberHasher.hashE164(it) }
-                                                } else null
-                                                NostrRelaySyncWorker.syncNow(applicationContext, forceFullSync = true, targetNumberHash = targetHash)
-                                            }
-                                            onResults(CallerSearchEngine.search(query))
-                                            onDone()
-                                            statusBanner = "Deep Search complete ($synced relay records checked)."
+                                    // Start Nostr search in background while rewarded ad plays; reveal only after ad completes
+                                    val prefetchJob = scope.async(Dispatchers.IO) {
+                                        val targetHash = if (query.count { it.isDigit() } >= 7) {
+                                            NumberHasher.normalizeToE164(query)?.let { NumberHasher.hashE164(it) }
+                                        } else null
+                                        val synced = if (targetHash != null) {
+                                            NostrRelaySyncWorker.fastSearch(applicationContext, targetHash)
+                                        } else {
+                                            NostrRelaySyncWorker.syncNow(applicationContext, forceFullSync = true)
                                         }
+                                        synced to CallerSearchEngine.search(query, bypassHotCache = true)
                                     }
+                                    PolicySafeAdsManager.showRewardedForDeepSync(
+                                        activity = this@MainActivity,
+                                        onRewardEarned = {
+                                            scope.launch {
+                                                val (synced, results) = prefetchJob.await()
+                                                onResults(results)
+                                                deepSearchPopupResults = results
+                                                onDone()
+                                                statusBanner = "Deep Search complete ($synced relay matches)."
+                                            }
+                                        },
+                                        onAdDismissedWithoutReward = {
+                                            prefetchJob.cancel()
+                                            onDone()
+                                            statusBanner = "Complete the ad to view Deep Search results."
+                                        }
+                                    )
                                 }
                             )
                             1 -> ScamScannerTab(
                                 isActivated = isActivated,
+                                recentCalls = recentCalls,
+                                onInspectCall = inspectUnknownNumberWithAd,
                                 onScanScreenshot = {
                                     if (!isActivated) { selectedTab = 2; statusBanner = "Activate profile first in Profile tab."; return@ScamScannerTab }
                                     imagePicker.launch("image/*")
@@ -293,6 +405,8 @@ class MainActivity : FragmentActivity() {
                             2 -> ProfileAndSimTab(
                                 sims = activeSims,
                                 savedProfile = savedProfile,
+                                recentCalls = recentCalls,
+                                onInspectCall = inspectUnknownNumberWithAd,
                                 googleEmail = verifiedGoogleEmail,
                                 onSignInWithGoogle = {
                                     val hasPhonePerm = androidx.core.content.ContextCompat.checkSelfPermission(
@@ -343,7 +457,7 @@ class MainActivity : FragmentActivity() {
                                                         LocalDb.saveProfile(prof)
                                                         if (shareName) {
                                                             val claim = ProfileNameSync.createNameBroadcast(
-                                                                LocalUserProfile(prof.displayName, verifiedE164, verifiedEmail = gEmail ?: "", company = company, shareNamePublicly = true),
+                                                                LocalUserProfile(prof.displayName, verifiedE164, verifiedEmail = "", company = company, shareNamePublicly = true),
                                                                 seq = nowSec, timestampSec = nowSec, pubKeyHex = pubHex, privateKey32Bytes = priv
                                                             )
                                                             if (claim != null) {
@@ -400,6 +514,13 @@ class MainActivity : FragmentActivity() {
                                     }
                                 }
                             )
+                            3 -> CallLogTab(
+                                recentCalls = recentCalls,
+                                onInspectCall = inspectUnknownNumberWithAd,
+                                onRefreshCalls = {
+                                    scope.launch { recentCalls = LocalDb.getRecentScreenedCalls() }
+                                }
+                            )
                         }
                     }
                 }
@@ -421,6 +542,7 @@ fun ShieldAndSearchTab(
     hasTelephony: Boolean,
     recentCalls: List<CallHistoryEntity>,
     statusBanner: String?,
+    onInspectCall: (String) -> Unit,
     onRequestCallScreening: () -> Unit,
     onRequestUssdGuard: () -> Unit,
     onRequestOverlay: () -> Unit,
@@ -430,6 +552,16 @@ fun ShieldAndSearchTab(
     var searchQuery by remember { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<CallerSearchResult>>(emptyList()) }
     var isSearching by remember { mutableStateOf(false) }
+    LaunchedEffect(searchQuery) {
+        if (searchQuery.count { it.isDigit() } >= 7) {
+            NostrRelayPool.warmUp()
+            if (searchQuery.count { it.isDigit() } >= 10) {
+                withContext(Dispatchers.Default) {
+                    NumberHasher.normalizeToE164(searchQuery)?.let { NumberHasher.hashE164(it) }
+                }
+            }
+        }
+    }
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
     val prefs = remember { ctx.getSharedPreferences("infiguard_prefs", Context.MODE_PRIVATE) }
@@ -573,7 +705,7 @@ fun ShieldAndSearchTab(
 }
 
 @Composable
-fun ScamScannerTab(isActivated: Boolean, onScanScreenshot: () -> Unit) {
+fun ScamScannerTab(isActivated: Boolean, recentCalls: List<CallHistoryEntity>, onInspectCall: (String) -> Unit, onScanScreenshot: () -> Unit) {
     var urlInput by remember { mutableStateOf("") }
     var urlResult by remember { mutableStateOf<String?>(null) }
     val clipboard = LocalClipboardManager.current
@@ -623,6 +755,20 @@ fun ScamScannerTab(isActivated: Boolean, onScanScreenshot: () -> Unit) {
                 }
             }
         }
+
+        Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Call Log: Unknown Numbers", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                val unknowns = recentCalls.filter { it.displayName.contains("Unknown", ignoreCase = true) }.take(5)
+                if (unknowns.isEmpty()) {
+                    Text("No unknown callers logged yet.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                } else {
+                    unknowns.forEach { call ->
+                        CallLogItemCard(call = call, onInspectCall = onInspectCall)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -630,6 +776,8 @@ fun ScamScannerTab(isActivated: Boolean, onScanScreenshot: () -> Unit) {
 fun ProfileAndSimTab(
     sims: List<SimSlotOption>,
     savedProfile: LocalProfileEntity?,
+    recentCalls: List<CallHistoryEntity>,
+    onInspectCall: (String) -> Unit,
     googleEmail: String?,
     onSignInWithGoogle: () -> Unit,
     statusBanner: String?,

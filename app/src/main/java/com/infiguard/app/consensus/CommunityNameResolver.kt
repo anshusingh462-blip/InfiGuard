@@ -24,8 +24,8 @@ object CommunityNameResolver {
         return cleaned
     }
 
-    fun resolveBestName(votes: List<ContactTagVote>, nowSec: Long): SuggestedNameResult? {
-        if (votes.size < MIN_CONSENSUS_VOTES) return null
+    fun resolveBestName(votes: List<ContactTagVote>, nowSec: Long, minVotes: Int = 1): SuggestedNameResult? {
+        if (votes.size < minVotes) return null
         val lambda = ln(2.0) / HALF_LIFE_SEC
         val buckets = HashMap<String, MutableList<ContactTagVote>>()
 
@@ -39,7 +39,7 @@ object CommunityNameResolver {
         var bestCount = 0
 
         for ((_, group) in buckets) {
-            if (group.size < MIN_CONSENSUS_VOTES) continue
+            if (group.size < minVotes) continue
             val weight = group.sumOf { vote ->
                 val age = (nowSec - vote.updatedAtSec).coerceAtLeast(0L).toDouble()
                 vote.trustScore.coerceIn(0.1, 1.0) * exp(-lambda * age)

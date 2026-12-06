@@ -124,7 +124,7 @@ object NostrEventSigner {
             put(30078)
             put(tags)
             put(payloadJson)
-        }.toString()
+        }.toString().replace("\\/", "/")
 
         val idBytes = sha256(serialized.toByteArray(Charsets.UTF_8))
         val idHex = idBytes.toHex()
@@ -138,6 +138,6 @@ object NostrEventSigner {
             put("tags", tags)
             put("content", payloadJson)
             put("sig", sigHex)
-        }.toString()
+        }.toString().replace("\\/", "/")
     }
 }

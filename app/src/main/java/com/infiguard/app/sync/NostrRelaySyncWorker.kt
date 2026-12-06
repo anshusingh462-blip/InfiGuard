@@ -11,13 +11,146 @@ import com.infiguard.app.data.LocalDb
 import com.infiguard.app.profile.ProfileNameSync
 import com.infiguard.app.profile.SignedCallerName
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.*
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Collections
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Persistent 0-RTT WebSocket pool for Nostr relays.
+ * Eliminates TCP + TLS 1.3 + WebSocket handshake latency on remote user searches.
+ */
+object NostrRelayPool {
+    val relays = listOf(
+        "wss://relay.damus.io",
+        "wss://nos.lol",
+        "wss://relay.nostr.band",
+        "wss://relay.primal.net"
+    )
+
+    val client: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS) // Required for persistent WebSockets
+        .pingInterval(20, TimeUnit.SECONDS)
+        .build()
+
+    private class RelayConn(val url: String) {
+        @Volatile var ws: WebSocket? = null
+        @Volatile var isOpen: Boolean = false
+        val pendingSubs = ConcurrentHashMap<String, SubSink>()
+    }
+
+    class SubSink(
+        val onEvent: (JSONObject) -> Unit,
+        val onEose: () -> Unit
+    )
+
+    private val pool = ConcurrentHashMap<String, RelayConn>()
+
+    fun warmUp() {
+        for (url in relays) {
+            val conn = pool.getOrPut(url) { RelayConn(url) }
+            if (conn.ws == null) {
+                connect(conn)
+            }
+        }
+    }
+
+    @Synchronized
+    private fun connect(conn: RelayConn) {
+        if (conn.ws != null) return
+        val ws = client.newWebSocket(Request.Builder().url(conn.url).build(), object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                conn.isOpen = true
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val arr = runCatching { JSONArray(text) }.getOrNull() ?: return
+                val type = arr.optString(0)
+                val subId = arr.optString(1)
+                when (type) {
+                    "EVENT" -> arr.optJSONObject(2)?.let { ev -> conn.pendingSubs[subId]?.onEvent?.invoke(ev) }
+                    "EOSE" -> conn.pendingSubs.remove(subId)?.onEose?.invoke()
+                }
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                conn.isOpen = false
+                conn.ws = null
+                conn.pendingSubs.values.forEach { it.onEose() }
+                conn.pendingSubs.clear()
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                conn.isOpen = false
+                conn.ws = null
+                conn.pendingSubs.values.forEach { it.onEose() }
+                conn.pendingSubs.clear()
+            }
+        })
+        conn.ws = ws
+    }
+
+    fun sendQuery(subId: String, filter: JSONObject, sink: SubSink): List<() -> Unit> {
+        warmUp()
+        val reqFrame = """["REQ","$subId",$filter]"""
+        val closeFrame = """["CLOSE","$subId"]"""
+        val cleanups = mutableListOf<() -> Unit>()
+
+        for (url in relays) {
+            val conn = pool[url] ?: continue
+            val ws = conn.ws
+            if (ws != null && conn.isOpen) {
+                conn.pendingSubs[subId] = sink
+                if (!ws.send(reqFrame)) {
+                    conn.pendingSubs.remove(subId)
+                    sink.onEose()
+                } else {
+                    cleanups += {
+                        conn.pendingSubs.remove(subId)
+                        runCatching { ws.send(closeFrame) }
+                    }
+                }
+            } else {
+                // Fallback one-shot socket if this relay is still connecting
+                val oneShot = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        webSocket.send(reqFrame)
+                    }
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        val arr = runCatching { JSONArray(text) }.getOrNull() ?: return
+                        when (arr.optString(0)) {
+                            "EVENT" -> arr.optJSONObject(2)?.let { sink.onEvent(it) }
+                            "EOSE" -> {
+                                webSocket.send(closeFrame)
+                                webSocket.close(1000, "Done")
+                                sink.onEose()
+                            }
+                        }
+                    }
+                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        sink.onEose()
+                    }
+                })
+                cleanups += { runCatching { oneShot.cancel() } }
+            }
+        }
+        return cleanups
+    }
+}
 
 class NostrRelaySyncWorker(appContext: Context, params: WorkerParameters) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result {
@@ -26,18 +159,77 @@ class NostrRelaySyncWorker(appContext: Context, params: WorkerParameters) : Coro
     }
 
     companion object {
-        private val relays = listOf(
-            "wss://relay.damus.io",
-            "wss://nos.lol",
-            "wss://relay.nostr.band",
-            "wss://relay.primal.net"
-        )
+        private val relays = NostrRelayPool.relays
         private val client = OkHttpClient.Builder()
-            .connectTimeout(6, TimeUnit.SECONDS)
-            .readTimeout(12, TimeUnit.SECONDS)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
             .build()
 
-        suspend fun syncNow(context: Context, forceFullSync: Boolean = false, targetNumberHash: String? = null): Int {
+        /**
+         * 0-RTT Pooled Streaming First-Hit Race:
+         * Sends targeted #d query over already-open TLS WebSockets simultaneously.
+         * Exits within 120ms of the FIRST matching event (or as soon as 2 relays EOSE).
+         */
+        suspend fun fastSearch(context: Context, targetNumberHash: String): Int = coroutineScope {
+            LocalDb.init(context.applicationContext)
+            val nowSec = System.currentTimeMillis() / 1000L
+            val subId = "zf-" + UUID.randomUUID().toString().take(8)
+            val filter = JSONObject().apply {
+                put("kinds", JSONArray(listOf(30078)))
+                put("#t", JSONArray(listOf("infiguard-v1")))
+                put("#d", JSONArray(listOf(targetNumberHash)))
+                put("limit", 25)
+            }
+
+            val collected = Collections.synchronizedList(mutableListOf<JSONObject>())
+            val signal = Channel<Boolean>(Channel.UNLIMITED) // true = event, false = eose
+
+            val cleanups = NostrRelayPool.sendQuery(
+                subId = subId,
+                filter = filter,
+                sink = NostrRelayPool.SubSink(
+                    onEvent = { ev ->
+                        collected.add(ev)
+                        signal.trySend(true)
+                    },
+                    onEose = {
+                        signal.trySend(false)
+                    }
+                )
+            )
+
+            withTimeoutOrNull(1_800L) {
+                var eoseCount = 0
+                var hitSeen = false
+                while (eoseCount < relays.size) {
+                    val isEvent = signal.receive()
+                    if (isEvent) {
+                        if (!hitSeen) {
+                            hitSeen = true
+                            // Brief 120ms merge window for sibling relay tags, then return immediately
+                            withTimeoutOrNull(120L) {
+                                while (eoseCount < relays.size) {
+                                    if (!signal.receive()) eoseCount++
+                                }
+                            }
+                            break
+                        }
+                    } else {
+                        eoseCount++
+                        if (eoseCount >= 2 && (hitSeen || eoseCount >= relays.size)) break
+                    }
+                }
+            }
+            cleanups.forEach { it() }
+
+            var processed = 0
+            for (event in collected.toList()) {
+                if (handleIncomingEvent(event, nowSec)) processed++
+            }
+            processed
+        }
+
+        suspend fun syncNow(context: Context, forceFullSync: Boolean = false, targetNumberHash: String? = null): Int = coroutineScope {
             LocalDb.init(context.applicationContext)
             val nowSec = System.currentTimeMillis() / 1000L
             val lastSyncSec = LocalDb.getLastSyncTimestamp()
@@ -48,13 +240,14 @@ class NostrRelaySyncWorker(appContext: Context, params: WorkerParameters) : Coro
                 NostrEventSigner.wrapPayloadToNostrEvent(context.applicationContext, item.eventJson, nowSec)
             }
 
-            var anyAccepted = false
-            var totalReceived = 0
-            for (relayUrl in relays) {
-                val (accepted, received) = syncWithRelay(relayUrl, sinceSec, signedOutboxEvents, nowSec, targetNumberHash)
-                if (accepted) anyAccepted = true
-                totalReceived += received
-            }
+            val results = relays.map { relayUrl ->
+                async(Dispatchers.IO) {
+                    syncWithRelay(relayUrl, sinceSec, signedOutboxEvents, nowSec, targetNumberHash)
+                }
+            }.awaitAll()
+
+            val anyAccepted = results.any { it.first }
+            val totalReceived = results.sumOf { it.second }
 
             if (outboxItems.isNotEmpty() && anyAccepted) {
                 LocalDb.deleteOutboxByIds(outboxItems.map { it.id })
@@ -63,7 +256,7 @@ class NostrRelaySyncWorker(appContext: Context, params: WorkerParameters) : Coro
             LocalDb.pruneExpiredReports(nowSec - 180L * 86_400L)
             LocalDb.rebuildPrefixGate()
             LocalDb.setLastSyncTimestamp(nowSec)
-            return totalReceived
+            totalReceived
         }
 
         private suspend fun syncWithRelay(
@@ -81,13 +274,20 @@ class NostrRelaySyncWorker(appContext: Context, params: WorkerParameters) : Coro
 
             val ws = client.newWebSocket(Request.Builder().url(relayUrl).build(), object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    signedOutboxEvents.forEach { webSocket.send("""["EVENT",$it]""") }
+                    if (signedOutboxEvents.isNotEmpty()) {
+                        CoroutineScope(Dispatchers.IO).launch {
+                            for (ev in signedOutboxEvents) {
+                                webSocket.send("""["EVENT",$ev]""")
+                                delay(35L)
+                            }
+                        }
+                    }
                     if (!targetNumberHash.isNullOrBlank()) {
                         val targetFilter = JSONObject().apply {
                             put("kinds", JSONArray(listOf(30078)))
                             put("#t", JSONArray(listOf("infiguard-v1")))
                             put("#d", JSONArray(listOf(targetNumberHash)))
-                            put("limit", 50)
+                            put("limit", 25)
                         }
                         webSocket.send("""["REQ","zs-target",$targetFilter]""")
                     }
@@ -127,7 +327,8 @@ class NostrRelaySyncWorker(appContext: Context, params: WorkerParameters) : Coro
                 }
             })
 
-            withTimeoutOrNull(8_000L) { done.await() }
+            val timeoutMs = if (signedOutboxEvents.size > 20) 18_000L else 6_000L
+            withTimeoutOrNull(timeoutMs) { done.await() }
             ws.cancel()
 
             var processed = 0

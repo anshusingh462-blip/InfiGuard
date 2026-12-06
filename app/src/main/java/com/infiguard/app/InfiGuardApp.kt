@@ -10,6 +10,7 @@ import com.infiguard.app.crypto.KeystoreDbKeyManager
 import com.infiguard.app.crypto.NumberHasher
 import com.infiguard.app.data.LocalDb
 import com.infiguard.app.fast.ContactAllowlistCache
+import com.infiguard.app.sync.NostrRelayPool
 import com.infiguard.app.sync.NostrRelaySyncWorker
 import kotlinx.coroutines.*
 import java.io.File
@@ -43,6 +44,7 @@ class InfiGuardApp : Application() {
         runCatching { NumberHasher.configureForDevice(applicationContext) }
 
         appScope.launch {
+            runCatching { NostrRelayPool.warmUp() }
             runCatching {
                 LocalDb.init(applicationContext)
                 LocalDb.rebuildBlockIndex()

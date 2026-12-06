@@ -2,9 +2,12 @@ package com.infiguard.app.ads
 
 import android.app.Activity
 import android.content.Context
+import android.graphics.Color as AndroidColor
 import android.os.Bundle
-import android.view.LayoutInflater
-import android.widget.Button
+import android.view.Gravity
+import android.view.ViewGroup
+import android.widget.Button as AndroidButton
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
@@ -14,13 +17,11 @@ import com.google.ads.mediation.admob.AdMobAdapter
 import com.google.android.gms.ads.*
 import com.google.android.gms.ads.interstitial.InterstitialAd
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
-import com.google.android.gms.ads.nativead.NativeAd
 import com.google.android.gms.ads.nativead.NativeAdView
 import com.google.android.gms.ads.rewarded.RewardedAd
 import com.google.android.gms.ads.rewarded.RewardedAdLoadCallback
 
 object PolicySafeAdsManager {
-    // Official Google AdMob Test Unit IDs (safe for testing, replace on release)
     const val TEST_BANNER_ID = "ca-app-pub-1106635575392907/5455359154"
     const val TEST_INTERSTITIAL_ID = "ca-app-pub-1106635575392907/4425348510"
     const val TEST_REWARDED_ID = "ca-app-pub-1106635575392907/8879598841"
@@ -61,12 +62,35 @@ object PolicySafeAdsManager {
         }) }
     }
 
-    fun showRewardedForDeepSync(activity: Activity, onRewardEarned: () -> Unit) {
-        rewardedAd?.let { ad ->
-            ad.show(activity) { onRewardEarned() }
-            rewardedAd = null
+    fun showRewardedForDeepSync(
+        activity: Activity,
+        onRewardEarned: () -> Unit,
+        onAdDismissedWithoutReward: () -> Unit = {}
+    ) {
+        val ad = rewardedAd
+        if (ad == null) {
             preloadRewarded(activity.applicationContext)
-        } ?: onRewardEarned()
+            onRewardEarned()
+            return
+        }
+        var earned = false
+        ad.fullScreenContentCallback = object : FullScreenContentCallback() {
+            override fun onAdDismissedFullScreenContent() {
+                rewardedAd = null
+                preloadRewarded(activity.applicationContext)
+                if (!earned) onAdDismissedWithoutReward()
+            }
+
+            override fun onAdFailedToShowFullScreenContent(adError: AdError) {
+                rewardedAd = null
+                preloadRewarded(activity.applicationContext)
+                onRewardEarned()
+            }
+        }
+        ad.show(activity) {
+            earned = true
+            onRewardEarned()
+        }
     }
 }
 
@@ -80,6 +104,77 @@ fun TestBannerAd(modifier: Modifier = Modifier) {
                 adUnitId = PolicySafeAdsManager.TEST_BANNER_ID
                 loadAd(PolicySafeAdsManager.nonPersonalizedRequest())
             }
+        }
+    )
+}
+
+@Composable
+fun PopupNativeAd(modifier: Modifier = Modifier) {
+    AndroidView(
+        modifier = modifier.fillMaxWidth(),
+        factory = { context ->
+            val container = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+
+            val fallbackBanner = AdView(context).apply {
+                setAdSize(AdSize.BANNER)
+                adUnitId = PolicySafeAdsManager.TEST_BANNER_ID
+                loadAd(PolicySafeAdsManager.nonPersonalizedRequest())
+            }
+            container.addView(fallbackBanner)
+
+            runCatching {
+                val adLoader = AdLoader.Builder(context, PolicySafeAdsManager.TEST_NATIVE_ID)
+                    .forNativeAd { nativeAd ->
+                        val adView = NativeAdView(context)
+                        val card = LinearLayout(context).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(24, 20, 24, 20)
+                            setBackgroundColor(AndroidColor.parseColor("#1B2842"))
+                        }
+                        val badge = TextView(context).apply {
+                            text = "Ad • Sponsored"
+                            textSize = 10f
+                            setTextColor(AndroidColor.parseColor("#38BDF8"))
+                        }
+                        val headline = TextView(context).apply {
+                            text = nativeAd.headline ?: "Sponsored"
+                            textSize = 14f
+                            setTextColor(AndroidColor.parseColor("#F1F5F9"))
+                        }
+                        val body = TextView(context).apply {
+                            text = nativeAd.body ?: ""
+                            textSize = 12f
+                            setTextColor(AndroidColor.parseColor("#94A3B8"))
+                        }
+                        val cta = AndroidButton(context).apply {
+                            text = nativeAd.callToAction ?: "Learn More"
+                            textSize = 12f
+                            gravity = Gravity.CENTER
+                        }
+                        card.addView(badge)
+                        card.addView(headline)
+                        if (!nativeAd.body.isNullOrBlank()) card.addView(body)
+                        card.addView(cta)
+
+                        adView.headlineView = headline
+                        adView.bodyView = body
+                        adView.callToActionView = cta
+                        adView.addView(card)
+                        adView.setNativeAd(nativeAd)
+
+                        container.removeAllViews()
+                        container.addView(adView)
+                    }
+                    .build()
+                adLoader.loadAd(PolicySafeAdsManager.nonPersonalizedRequest())
+            }
+            container
         }
     )
 }

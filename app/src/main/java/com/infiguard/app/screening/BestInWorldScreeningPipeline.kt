@@ -73,7 +73,7 @@ object BestInWorldScreeningPipeline {
         val reason = when {
             verdict == CallVerdict.WARN -> "Suspected Spam (Peer Reports)"
             cnapName != null -> "Network Verified (CNAP)"
-            ownerInfo != null -> if (!ownerInfo.verifiedEmail.isNullOrBlank()) "Verified: ${ownerInfo.verifiedEmail}" else "Verified Profile"
+            ownerInfo != null -> "Verified InfiGuard Profile"
             communityName != null -> "Community Suggested (${communityName.confidenceVotes} peers)"
             else -> "Unknown Caller"
         }
