@@ -220,18 +220,34 @@ object LocalDb {
         synchronized(this) {
             if (db != null) return
             appContextRef = context.applicationContext
-            val factory = KeystoreDbKeyManager.getSqlCipherFactory(context)
-            db = Room.databaseBuilder(context.applicationContext, InfiGuardDatabase::class.java, "infiguard_vault.db")
-                .openHelperFactory(factory)
-                .fallbackToDestructiveMigration()
-                .addCallback(object : RoomDatabase.Callback() {
-                    override fun onOpen(db: SupportSQLiteDatabase) {
-                        db.execSQL("PRAGMA journal_mode=WAL;")
-                        db.execSQL("PRAGMA synchronous=NORMAL;")
-                        db.execSQL("PRAGMA temp_store=MEMORY;")
-                    }
-                })
-                .build()
+            fun openVault(): InfiGuardDatabase {
+                val factory = KeystoreDbKeyManager.getSqlCipherFactory(context)
+                return Room.databaseBuilder(context.applicationContext, InfiGuardDatabase::class.java, "infiguard_vault.db")
+                    .openHelperFactory(factory)
+                    .fallbackToDestructiveMigration()
+                    .addCallback(object : RoomDatabase.Callback() {
+                        override fun onOpen(db: SupportSQLiteDatabase) {
+                            db.execSQL("PRAGMA journal_mode=WAL;")
+                            db.execSQL("PRAGMA synchronous=NORMAL;")
+                            db.execSQL("PRAGMA temp_store=MEMORY;")
+                        }
+                    })
+                    .build()
+            }
+
+            var candidate = openVault()
+            try {
+                candidate.openHelper.writableDatabase
+            } catch (_: Throwable) {
+                runCatching { candidate.close() }
+                context.applicationContext.getDatabasePath("infiguard_vault.db").delete()
+                context.applicationContext.getDatabasePath("infiguard_vault.db-wal").delete()
+                context.applicationContext.getDatabasePath("infiguard_vault.db-shm").delete()
+                context.applicationContext.getSharedPreferences("secure_db_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+                candidate = openVault()
+                candidate.openHelper.writableDatabase
+            }
+            db = candidate
         }
     }
 

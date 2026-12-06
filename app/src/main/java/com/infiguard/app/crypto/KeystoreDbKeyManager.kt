@@ -50,12 +50,16 @@ object KeystoreDbKeyManager {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val masterKey = getOrCreateMasterKey()
 
-        val rawPassphrase: ByteArray = if (prefs.contains(PREF_WRAPPED_KEY)) {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            val iv = Base64.decode(prefs.getString(PREF_IV, ""), Base64.NO_WRAP)
-            cipher.init(Cipher.DECRYPT_MODE, masterKey, GCMParameterSpec(128, iv))
-            cipher.doFinal(Base64.decode(prefs.getString(PREF_WRAPPED_KEY, ""), Base64.NO_WRAP))
-        } else {
+        val existingPass = if (prefs.contains(PREF_WRAPPED_KEY)) {
+            runCatching {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                val iv = Base64.decode(prefs.getString(PREF_IV, ""), Base64.NO_WRAP)
+                cipher.init(Cipher.DECRYPT_MODE, masterKey, GCMParameterSpec(128, iv))
+                cipher.doFinal(Base64.decode(prefs.getString(PREF_WRAPPED_KEY, ""), Base64.NO_WRAP))
+            }.getOrNull()
+        } else null
+
+        val rawPassphrase: ByteArray = existingPass ?: run {
             val freshKey = ByteArray(32).also { SecureRandom().nextBytes(it) }
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, masterKey)
@@ -67,12 +71,7 @@ object KeystoreDbKeyManager {
             freshKey
         }
 
-        val wipeHook = object : SQLiteDatabaseHook {
-            override fun preKey(connection: SQLiteConnection?) = Unit
-            override fun postKey(connection: SQLiteConnection?) {
-                rawPassphrase.fill(0)
-            }
-        }
-        return SupportOpenHelperFactory(rawPassphrase, wipeHook, false)
+        // Note: SupportOpenHelperFactory reuses this array for pooled WAL connections; do not zero it in postKey
+        return SupportOpenHelperFactory(rawPassphrase)
     }
 }
