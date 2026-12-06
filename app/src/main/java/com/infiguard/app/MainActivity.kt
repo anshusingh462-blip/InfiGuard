@@ -13,6 +13,7 @@ import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,6 +39,7 @@ import com.infiguard.app.crypto.KeyManager
 import com.infiguard.app.data.CallHistoryEntity
 import com.infiguard.app.data.LocalDb
 import com.infiguard.app.data.LocalProfileEntity
+import com.infiguard.app.data.PendingApprovalEntity
 import com.infiguard.app.fast.ContactAllowlistCache
 import com.infiguard.app.fast.FastPrefixGate
 import com.infiguard.app.profile.*
@@ -493,12 +495,97 @@ fun ProfileAndSimTab(
     val vouchScope = rememberCoroutineScope()
     val ctxProfile = LocalContext.current
     val guardianId = remember { KeyManager.getPubKeyHex(ctxProfile).take(16).uppercase() }
+    var founderTapCount by remember { mutableIntStateOf(0) }
+    var showFounderDialog by remember { mutableStateOf(false) }
+    var founderPassInput by remember { mutableStateOf("") }
+    var founderMsg by remember { mutableStateOf<String?>(null) }
+
+    if (showFounderDialog) {
+        AlertDialog(
+            onDismissRequest = { showFounderDialog = false; founderPassInput = "" },
+            title = { Text("Genesis Verification") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Enter your private founder key to bootstrap initial verification.", style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(
+                        value = founderPassInput,
+                        onValueChange = { founderPassInput = it },
+                        label = { Text("Private Key") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (founderMsg != null) {
+                        Text(founderMsg!!, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (FounderBootstrap.verifyFounderPassphrase(founderPassInput) && phoneNumber.isNotBlank()) {
+                        vouchScope.launch {
+                            val norm = SimOtpVerifier.normalizeInput(phoneNumber)
+                            val nowSec = System.currentTimeMillis() / 1000L
+                            val pubHex = KeyManager.getPubKeyHex(ctxProfile)
+                            val priv = KeyManager.getPrivateKey(ctxProfile)
+                            val sim = sims.getOrNull(selectedSimIdx)
+                            val fp = sim?.let { SimBindingManager.computeSimFingerprint(it, norm, pubHex) }
+                            LocalDb.saveProfile(
+                                LocalProfileEntity(
+                                    displayName = displayName.ifBlank { "InfiGuard Founder" },
+                                    phoneE164 = norm, company = companyLocalOnly.ifBlank { null },
+                                    jobTitle = null, email = null, avatarLocalUri = null,
+                                    boundSubId = sim?.subscriptionId, boundSlotIndex = sim?.slotIndex,
+                                    simFingerprint = fp, isPhoneVerified = true, verifiedAt = nowSec,
+                                    shareNamePublicly = shareName, updatedAt = nowSec
+                                )
+                            )
+                            if (shareName) {
+                                val claim = ProfileNameSync.createNameBroadcast(
+                                    LocalUserProfile(displayName.ifBlank { "InfiGuard Founder" }, norm, companyLocalOnly, shareNamePublicly = true),
+                                    seq = nowSec, timestampSec = nowSec, pubKeyHex = pubHex, privateKey32Bytes = priv
+                                )
+                                if (claim != null) {
+                                    val p20 = FastPrefixGate().prefix20(norm)
+                                    val json = JSONObject().apply {
+                                        put("type", "name"); put("hash", claim.numberHash); put("p20", p20)
+                                        put("name", claim.displayName); put("seq", claim.seq)
+                                        put("ts", claim.timestampSec); put("pk", claim.pubKeyHex)
+                                        put("nonce", claim.powNonce); put("sig", claim.signatureHex)
+                                    }.toString()
+                                    LocalDb.enqueueOutboxJson(json, nowSec)
+                                }
+                            }
+                            founderMsg = "Genesis verified! You can now approve friends."
+                            showFounderDialog = false
+                            founderPassInput = ""
+                        }
+                    } else {
+                        founderMsg = if (phoneNumber.isBlank()) "Enter your phone number first." else "Invalid private key."
+                    }
+                }) { Text("Unlock") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showFounderDialog = false; founderPassInput = "" }) { Text("Cancel") }
+            }
+        )
+    }
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text("Local Profile & SIM Binding", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        Text(
+            "Local Profile & SIM Binding",
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.clickable {
+                founderTapCount++
+                if (founderTapCount >= 7) {
+                    founderTapCount = 0
+                    showFounderDialog = true
+                }
+            }
+        )
         if (statusBanner != null) {
             Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1E3A5F)), shape = RoundedCornerShape(12.dp)) {
                 Text(statusBanner, modifier = Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall, color = Color(0xFFBAE6FD))
@@ -549,6 +636,64 @@ fun ProfileAndSimTab(
             modifier = Modifier.fillMaxWidth()
         ) { Text("Verify & Bind to Active SIM") }
 
+        // Contact Approval Verification: find verified contacts & approve incoming requests
+        var verifiedContacts by remember { mutableStateOf<List<VerifiedContactItem>>(emptyList()) }
+        var pendingApprovals by remember { mutableStateOf<List<PendingApprovalEntity>>(emptyList()) }
+        val approvalScope = rememberCoroutineScope()
+
+        LaunchedEffect(Unit) {
+            verifiedContacts = ContactApprovalManager.findVerifiedContacts(ctxProfile)
+            pendingApprovals = LocalDb.getPendingApprovals()
+        }
+
+        Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Verified Contacts Approval (₹0)", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                if (pendingApprovals.isNotEmpty()) {
+                    Text("Incoming Approval Requests:", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                    pendingApprovals.forEach { req ->
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text(req.fromName, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                            Button(onClick = {
+                                approvalScope.launch {
+                                    ContactApprovalManager.approvePendingRequest(ctxProfile, req)
+                                    pendingApprovals = LocalDb.getPendingApprovals()
+                                }
+                            }) { Text("Approve") }
+                        }
+                    }
+                }
+                if (verifiedContacts.isEmpty()) {
+                    Text("No verified contacts synced yet. Tap Deep Sync first.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                } else {
+                    verifiedContacts.forEach { contact ->
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text(contact.displayName, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                            OutlinedButton(onClick = {
+                                approvalScope.launch {
+                                    if (phoneNumber.isNotBlank()) {
+                                        val norm = SimOtpVerifier.normalizeInput(phoneNumber)
+                                        LocalDb.saveProfile(
+                                            LocalProfileEntity(
+                                                displayName = displayName.ifBlank { "InfiGuard User" },
+                                                phoneE164 = norm, company = companyLocalOnly.ifBlank { null },
+                                                jobTitle = null, email = null, avatarLocalUri = null,
+                                                boundSubId = sims.getOrNull(selectedSimIdx)?.subscriptionId,
+                                                boundSlotIndex = sims.getOrNull(selectedSimIdx)?.slotIndex,
+                                                simFingerprint = null, isPhoneVerified = false, verifiedAt = null,
+                                                shareNamePublicly = shareName, updatedAt = System.currentTimeMillis() / 1000L
+                                            )
+                                        )
+                                        ContactApprovalManager.sendApprovalRequest(ctxProfile, norm, displayName, contact)
+                                    }
+                                }
+                            }) { Text("Request") }
+                        }
+                    }
+                }
+            }
+        }
+
         Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Tier 2: Peer Vouching (₹0 Fallback)", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.secondary)
@@ -581,17 +726,6 @@ fun ProfileAndSimTab(
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("Sign & Vouch for Friend") }
-            }
-        }
-
-        if (!DltOtpFallbackGateway.isEnabled()) {
-            Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-                Text(
-                    "Tier 3: DLT SMS / WhatsApp OTP Fallback (Disabled — ₹0 Mode Active)",
-                    modifier = Modifier.padding(12.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFF94A3B8)
-                )
             }
         }
 

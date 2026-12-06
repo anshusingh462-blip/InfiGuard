@@ -5,7 +5,12 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.infiguard.app.crypto.ReportCrypto
 import com.infiguard.app.crypto.SignedSpamReport
+import com.infiguard.app.crypto.KeyManager
+import com.infiguard.app.crypto.NumberHasher
 import com.infiguard.app.data.LocalDb
+import com.infiguard.app.data.PendingApprovalEntity
+import com.infiguard.app.fast.FastPrefixGate
+import com.infiguard.app.profile.LocalUserProfile
 import com.infiguard.app.profile.PeerVouchManager
 import com.infiguard.app.profile.ProfileNameSync
 import com.infiguard.app.profile.SignedCallerName
@@ -80,9 +85,47 @@ class NostrRelaySyncWorker(appContext: Context, params: WorkerParameters) : Coro
                 )
                 if (ReportCrypto.verifyReport(report, nowSec)) LocalDb.insertVerifiedSpamReport(report, content.optInt("p20"))
             }
+            "vouch_req" -> {
+                val profile = LocalDb.getProfile()
+                if (profile?.isPhoneVerified == true) {
+                    val myHash = NumberHasher.hashE164(profile.phoneE164)
+                    if (myHash != null && content.optString("target_hash") == myHash) {
+                        LocalDb.insertPendingApproval(
+                            PendingApprovalEntity(
+                                fromPubkey = content.optString("from_pk"),
+                                fromHash = content.optString("from_hash"),
+                                fromName = content.optString("from_name", "Contact"),
+                                prefix20 = content.optInt("p20"),
+                                requestedAt = content.optLong("ts", nowSec)
+                            )
+                        )
+                    }
+                }
+            }
             "vouch" -> {
                 if (PeerVouchManager.verifyVouchPayload(content, nowSec)) {
-                    // Valid peer attestation received over decentralized relay
+                    val myPk = KeyManager.getPubKeyHex(applicationContext)
+                    if (content.optString("target_pk") == myPk) {
+                        LocalDb.markProfileVerified(nowSec)
+                        val profile = LocalDb.getProfile()
+                        if (profile != null && profile.shareNamePublicly) {
+                            val claim = ProfileNameSync.createNameBroadcast(
+                                LocalUserProfile(profile.displayName, profile.phoneE164, profile.company, shareNamePublicly = true),
+                                seq = nowSec, timestampSec = nowSec, pubKeyHex = myPk,
+                                privateKey32Bytes = KeyManager.getPrivateKey(applicationContext)
+                            )
+                            if (claim != null) {
+                                val p20 = FastPrefixGate().prefix20(profile.phoneE164)
+                                val json = JSONObject().apply {
+                                    put("type", "name"); put("hash", claim.numberHash); put("p20", p20)
+                                    put("name", claim.displayName); put("seq", claim.seq)
+                                    put("ts", claim.timestampSec); put("pk", claim.pubKeyHex)
+                                    put("nonce", claim.powNonce); put("sig", claim.signatureHex)
+                                }.toString()
+                                LocalDb.enqueueOutboxJson(json, nowSec)
+                            }
+                        }
+                    }
                 }
             }
             "name" -> {

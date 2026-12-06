@@ -86,6 +86,15 @@ data class CallHistoryEntity(
     val timestampSec: Long
 )
 
+@Entity(tableName = "pending_approvals")
+data class PendingApprovalEntity(
+    @PrimaryKey val fromPubkey: String,
+    val fromHash: String,
+    val fromName: String,
+    val prefix20: Int,
+    val requestedAt: Long
+)
+
 @Entity(tableName = "sync_outbox")
 data class SyncOutboxEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -168,14 +177,26 @@ interface InfiGuardDao {
 
     @Query("DELETE FROM call_history_local")
     suspend fun clearCallHistory()
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPendingApproval(item: PendingApprovalEntity)
+
+    @Query("SELECT * FROM pending_approvals ORDER BY requestedAt DESC")
+    suspend fun getPendingApprovals(): List<PendingApprovalEntity>
+
+    @Query("DELETE FROM pending_approvals WHERE fromPubkey = :pk")
+    suspend fun deletePendingApproval(pk: String)
+
+    @Query("UPDATE local_user_profile SET isPhoneVerified = 1, verifiedAt = :nowSec WHERE id = 1")
+    suspend fun markProfileVerified(nowSec: Long)
 }
 
 @Database(
     entities = [
         LocalProfileEntity::class, LocalBlockEntity::class, PeerReportEntity::class,
-        SyncedCallerNameEntity::class, CommunityTagEntity::class, SyncOutboxEntity::class, CallHistoryEntity::class
+        SyncedCallerNameEntity::class, CommunityTagEntity::class, SyncOutboxEntity::class, CallHistoryEntity::class, PendingApprovalEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class InfiGuardDatabase : RoomDatabase() {
@@ -224,6 +245,10 @@ object LocalDb {
         dao().insertCallHistory(CallHistoryEntity(phoneE164 = e164, displayName = name, verdict = verdict, reason = reason, timestampSec = System.currentTimeMillis() / 1000L))
     }
     suspend fun getRecentScreenedCalls(): List<CallHistoryEntity> = runCatching { dao().getRecentCalls() }.getOrDefault(emptyList())
+    suspend fun insertPendingApproval(item: PendingApprovalEntity) = dao().insertPendingApproval(item)
+    suspend fun getPendingApprovals(): List<PendingApprovalEntity> = runCatching { dao().getPendingApprovals() }.getOrDefault(emptyList())
+    suspend fun deletePendingApproval(fromPubkey: String) = dao().deletePendingApproval(fromPubkey)
+    suspend fun markProfileVerified(nowSec: Long) = dao().markProfileVerified(nowSec)
     suspend fun getPeerVotes(hash: String) = dao().getPeerVotes(hash)
     suspend fun getSyncedCallerName(hash: String) = dao().getSyncedName(hash)
     suspend fun getExistingNameMeta(hash: String) = dao().getNameMeta(hash)
