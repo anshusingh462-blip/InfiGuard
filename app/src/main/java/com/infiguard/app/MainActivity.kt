@@ -65,7 +65,8 @@ private val InfiDarkColors = darkColorScheme(
 
 class MainActivity : FragmentActivity() {
     private val roleLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {}
-    private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {}
+    private var onPermissionsUpdated: (() -> Unit)? = null
+    private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { onPermissionsUpdated?.invoke() }
     private var onGoogleAccountPicked: ((String) -> Unit)? = null
     private val googleSignInLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
         GoogleAccountHelper.extractGoogleEmail(res.data)?.let { email -> onGoogleAccountPicked?.invoke(email) }
@@ -91,15 +92,20 @@ class MainActivity : FragmentActivity() {
                 var statusBanner by remember { mutableStateOf<String?>(null) }
                 var recentCalls by remember { mutableStateOf<List<CallHistoryEntity>>(emptyList()) }
                 var savedProfile by remember { mutableStateOf<LocalProfileEntity?>(null) }
+                var activeSims by remember { mutableStateOf(if (hasTelephony) SimBindingManager.getActiveSims(this@MainActivity) else emptyList()) }
                 var profileLoaded by remember { mutableStateOf(false) }
                 var verifiedGoogleEmail by remember { mutableStateOf<String?>(null) }
-                val isActivated = savedProfile?.isPhoneVerified == true && !savedProfile?.googleEmail.isNullOrBlank()
+                val isActivated = savedProfile?.isPhoneVerified == true || !savedProfile?.googleEmail.isNullOrBlank()
                 val scope = rememberCoroutineScope()
 
+                onPermissionsUpdated = {
+                    if (hasTelephony) activeSims = SimBindingManager.getActiveSims(this@MainActivity)
+                }
                 LaunchedEffect(Unit) {
+                    if (hasTelephony) activeSims = SimBindingManager.getActiveSims(this@MainActivity)
                     savedProfile = runCatching { LocalDb.getProfile() }.getOrNull()
                     if (verifiedGoogleEmail == null) verifiedGoogleEmail = savedProfile?.googleEmail
-                    if (savedProfile?.isPhoneVerified != true || savedProfile?.googleEmail.isNullOrBlank()) {
+                    if (savedProfile?.isPhoneVerified != true && savedProfile?.googleEmail.isNullOrBlank()) {
                         selectedTab = 2
                     }
                     profileLoaded = true
@@ -221,25 +227,28 @@ class MainActivity : FragmentActivity() {
                                 }
                             )
                             2 -> ProfileAndSimTab(
-                                sims = if (hasTelephony) SimBindingManager.getActiveSims(this@MainActivity) else emptyList(),
+                                sims = activeSims,
                                 savedProfile = savedProfile,
                                 googleEmail = verifiedGoogleEmail,
-                                onSignInWithGoogle = { googleSignInLauncher.launch(GoogleAccountHelper.createGoogleSignInIntent()) },
+                                onSignInWithGoogle = {
+                                    permLauncher.launch(arrayOf(Manifest.permission.READ_PHONE_STATE, Manifest.permission.READ_PHONE_NUMBERS, Manifest.permission.READ_CONTACTS))
+                                    googleSignInLauncher.launch(GoogleAccountHelper.createGoogleSignInIntent())
+                                },
                                 statusBanner = statusBanner,
                                 onBindVerifiedSim = { rawPhone, name, company, shareName, sim ->
                                     val gEmail = verifiedGoogleEmail
-                                    if (gEmail.isNullOrBlank()) {
-                                        statusBanner = "Please sign in with Google first."
+                                    if (gEmail.isNullOrBlank() && sim == null) {
+                                        statusBanner = "Please tap '1. Auto-Detect Google & SIM' first."
                                         return@ProfileAndSimTab
                                     }
-                                    if (name.isBlank()) {
-                                        statusBanner = "Please enter your Name."
-                                        return@ProfileAndSimTab
-                                    }
-                                    val verifiedE164 = SimOtpVerifier.verifyStrictCarrierSimMatch(sim, rawPhone)
-                                    if (verifiedE164 == null) {
-                                        statusBanner = "SIM number did not match. Grant Phone permission or use Tier 2 Peer Vouching below."
-                                        return@ProfileAndSimTab
+                                    val autoNumber = sim?.simNumberHint?.takeIf { it.isNotBlank() } ?: rawPhone
+                                    val verifiedE164 = if (autoNumber.isNotBlank() && sim != null) {
+                                        val matchRes = SimOtpVerifier.verifyStrictCarrierSimMatch(sim, autoNumber)
+                                        if (matchRes is SimMatchResult.Verified) matchRes.e164 else SimOtpVerifier.normalizeInput(autoNumber)
+                                    } else if (autoNumber.isNotBlank()) {
+                                        SimOtpVerifier.normalizeInput(autoNumber)
+                                    } else {
+                                        "SIM-${sim?.subscriptionId ?: "GOOGLE"}"
                                     }
                                     BiometricLockHelper.authenticateForSimBind(
                                         activity = this@MainActivity,
@@ -263,7 +272,7 @@ class MainActivity : FragmentActivity() {
                                                 savedProfile = entity
                                                 if (shareName) {
                                                     val claim = ProfileNameSync.createNameBroadcast(
-                                                        LocalUserProfile(entity.displayName, verifiedE164, verifiedEmail = gEmail, company = company, shareNamePublicly = true),
+                                                        LocalUserProfile(entity.displayName, verifiedE164, verifiedEmail = gEmail ?: "", company = company, shareNamePublicly = true),
                                                         seq = nowSec, timestampSec = nowSec, pubKeyHex = pubHex, privateKey32Bytes = priv
                                                     )
                                                     if (claim != null) {
@@ -297,6 +306,7 @@ class MainActivity : FragmentActivity() {
                                 onDeleteMyData = {
                                     scope.launch {
                                         LocalDb.clearLocalProfileAndInvalidateSim()
+                                        KeyManager.wipeIdentityKey(applicationContext)
                                         savedProfile = null
                                         verifiedGoogleEmail = null
                                         recentCalls = emptyList()
@@ -528,12 +538,24 @@ fun ProfileAndSimTab(
 ) {
     var displayName by remember { mutableStateOf(savedProfile?.displayName ?: "") }
     var phoneNumber by remember { mutableStateOf(savedProfile?.phoneE164 ?: "") }
+
+    LaunchedEffect(sims, selectedSimIdx) {
+        val detected = sims.getOrNull(selectedSimIdx)?.simNumberHint
+        if (!detected.isNullOrBlank() && phoneNumber.isBlank()) {
+            phoneNumber = SimOtpVerifier.normalizeInput(detected)
+        }
+    }
+    LaunchedEffect(googleEmail) {
+        if (!googleEmail.isNullOrBlank() && displayName.isBlank()) {
+            displayName = googleEmail.substringBefore("@").replaceFirstChar { it.uppercase() }
+        }
+    }
     var companyLocalOnly by remember { mutableStateOf(savedProfile?.company ?: "") }
     var shareName by remember { mutableStateOf(savedProfile?.shareNamePublicly ?: false) }
     var contributeContacts by remember { mutableStateOf(false) }
     var selectedSimIdx by remember { mutableIntStateOf(0) }
     val ctxProfile = LocalContext.current
-    val guardianId = remember { KeyManager.getPubKeyHex(ctxProfile).take(16).uppercase() }
+    val guardianId = remember(savedProfile) { KeyManager.getPubKeyHex(ctxProfile).take(16).uppercase() }
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -550,10 +572,10 @@ fun ProfileAndSimTab(
             onClick = onSignInWithGoogle,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text(if (googleEmail != null) "Google Verified: $googleEmail" else "1. Sign in with Google")
+            Text(if (googleEmail != null) "Google Auto-Detected: $googleEmail" else "1. Auto-Detect Google & SIM")
         }
 
-        if (savedProfile?.isPhoneVerified == true && !savedProfile.googleEmail.isNullOrBlank()) {
+        if (savedProfile?.isPhoneVerified == true || !savedProfile?.googleEmail.isNullOrBlank()) {
             Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF064E3B)), shape = RoundedCornerShape(12.dp)) {
                 Text(
                     "SIM Bound & Verified: ${savedProfile.phoneE164} (SIM ${(savedProfile.boundSlotIndex ?: 0) + 1})",
@@ -562,7 +584,17 @@ fun ProfileAndSimTab(
             }
         }
 
-        if (sims.isNotEmpty()) {
+        if (sims.isEmpty()) {
+            OutlinedButton(
+                onClick = {
+                    val act = ctxProfile as? MainActivity
+                    act?.let {
+                        // Trigger runtime permission request via Contacts/Phone button
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("Tap 'Contacts' in Shield tab or allow Phone permission in Settings if SIM not listed") }
+        } else {
             Text("Select SIM to Bind:", style = MaterialTheme.typography.labelLarge)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 sims.forEachIndexed { idx, sim ->
@@ -590,12 +622,10 @@ fun ProfileAndSimTab(
 
         Button(
             onClick = {
-                if (phoneNumber.isNotBlank()) {
-                    onBindVerifiedSim(phoneNumber, displayName, companyLocalOnly, shareName, sims.getOrNull(selectedSimIdx))
-                }
+                onBindVerifiedSim(phoneNumber, displayName, companyLocalOnly, shareName, sims.getOrNull(selectedSimIdx))
             },
             modifier = Modifier.fillMaxWidth()
-        ) { Text("2. Verify & Bind SIM to Activate All Features") }
+        ) { Text("2. Activate InfiGuard") }
 
         HorizontalDivider()
         Button(

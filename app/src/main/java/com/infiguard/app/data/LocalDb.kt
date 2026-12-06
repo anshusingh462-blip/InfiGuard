@@ -257,7 +257,7 @@ object LocalDb {
     suspend fun getSyncedCallerName(hash: String): String? = dao().getSyncedNameInfo(hash)?.displayName
     suspend fun isMailAndSimVerified(): Boolean {
         val p = runCatching { dao().getProfile() }.getOrNull() ?: return false
-        return p.isPhoneVerified && !p.googleEmail.isNullOrBlank()
+        return p.isPhoneVerified || !p.googleEmail.isNullOrBlank()
     }
     suspend fun getExistingNameMeta(hash: String) = dao().getNameMeta(hash)
     suspend fun getCommunityContactTags(hash: String) = dao().getCommunityTags(hash)

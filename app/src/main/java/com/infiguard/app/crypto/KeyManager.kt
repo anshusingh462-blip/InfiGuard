@@ -49,10 +49,14 @@ object KeyManager {
         val pubB64 = prefs.getString(KEY_PUB, null)
 
         if (sealedB64 != null && ivB64 != null && pubB64 != null) {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, wrapKey, GCMParameterSpec(128, Base64.decode(ivB64, Base64.NO_WRAP)))
-            val priv = cipher.doFinal(Base64.decode(sealedB64, Base64.NO_WRAP))
-            return priv to Base64.decode(pubB64, Base64.NO_WRAP)
+            val recovered = runCatching {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, wrapKey, GCMParameterSpec(128, Base64.decode(ivB64, Base64.NO_WRAP)))
+                val priv = cipher.doFinal(Base64.decode(sealedB64, Base64.NO_WRAP))
+                priv to Base64.decode(pubB64, Base64.NO_WRAP)
+            }.getOrNull()
+            if (recovered != null) return recovered
+            prefs.edit().clear().commit()
         }
 
         val kp = Ed25519Sign.KeyPair.newKeyPair()
@@ -70,6 +74,15 @@ object KeyManager {
     }
 
     fun getPrivateKey(context: Context): ByteArray = ensureKeys(context).first
+    @Synchronized
+    fun wipeIdentityKey(context: Context) {
+        runCatching {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().commit()
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            if (ks.containsAlias(WRAP_ALIAS)) ks.deleteEntry(WRAP_ALIAS)
+        }
+    }
+
     fun getPubKeyHex(context: Context): String =
         ensureKeys(context).second.joinToString("") { "%02x".format(it) }
 }
