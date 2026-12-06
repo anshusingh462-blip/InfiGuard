@@ -12,6 +12,8 @@ import com.infiguard.app.fast.FastNumberIndex
 import com.infiguard.app.fast.FastPrefixGate
 
 object BestInWorldScreeningPipeline {
+    private val EMERGENCY_NUMBERS = setOf("112", "100", "101", "102", "108", "1930", "911", "999")
+
     suspend fun evaluate(
         context: Context,
         e164: String,
@@ -20,6 +22,12 @@ object BestInWorldScreeningPipeline {
         localBlockIndex: LongArray,
         prefixGate: FastPrefixGate
     ): FastCallScreeningService.ScreenResult {
+        // 0. Hard-allow emergency & cyber-fraud helplines (legal safety mandate)
+        val digitsOnly = e164.filter { it.isDigit() }
+        if (digitsOnly in EMERGENCY_NUMBERS) {
+            return FastCallScreeningService.ScreenResult(CallVerdict.ALLOW, "Emergency / Helpline", null)
+        }
+
         val packed = FastNumberIndex.packE164ToLong(e164)
 
         if (FastNumberIndex.contains(contactsIndex, packed)) {
@@ -59,10 +67,10 @@ object BestInWorldScreeningPipeline {
 
         val finalName = cnapName ?: ownerName ?: communityName?.displayName
         val reason = when {
-            verdict == CallVerdict.WARN -> "Suspected Spam"
+            verdict == CallVerdict.WARN -> "Suspected Spam (Peer Reports)"
             cnapName != null -> "Network Verified (CNAP)"
             ownerName != null -> "Verified Profile Name"
-            communityName != null -> "Suggested (${communityName.confidenceVotes} peers)"
+            communityName != null -> "Community Suggested (${communityName.confidenceVotes} peers)"
             else -> "Unknown Caller"
         }
         return FastCallScreeningService.ScreenResult(verdict, finalName, reason)

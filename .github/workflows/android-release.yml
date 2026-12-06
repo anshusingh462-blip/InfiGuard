@@ -59,14 +59,21 @@ jobs:
         run: |
           BUNDLE="${{ steps.ver.outputs.name }}"
           mkdir -p "dist/${BUNDLE}"
-          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
-          "$APKSIGNER" sign \
+          BUILD_TOOLS_DIR=$(dirname $(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1))
+          "$BUILD_TOOLS_DIR/zipalign" -p -f 4 \
+            app/build/outputs/apk/release/app-release-unsigned.apk \
+            app/build/outputs/apk/release/app-release-aligned.apk
+          "$BUILD_TOOLS_DIR/apksigner" sign \
             --ks release.keystore \
             --ks-key-alias "$ALIAS" \
             --ks-pass "pass:$SPASS" \
             --key-pass "pass:$KPASS" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
             --out "dist/${BUNDLE}/${BUNDLE}.apk" \
-            app/build/outputs/apk/release/app-release-unsigned.apk
+            app/build/outputs/apk/release/app-release-aligned.apk
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose "dist/${BUNDLE}/${BUNDLE}.apk" 
           jarsigner -verbose -sigalg SHA256withRSA -digestalg SHA-256 \
             -keystore release.keystore -storepass "$SPASS" -keypass "$KPASS" \
             app/build/outputs/bundle/release/app-release.aab "$ALIAS"

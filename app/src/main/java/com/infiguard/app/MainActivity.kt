@@ -64,7 +64,6 @@ class MainActivity : ComponentActivity() {
                         val res = ScreenshotQrScamScanner.scanImage(applicationContext, uri)
                         scanResultText = "Risk: ${res.riskLevel}\n" +
                             (if (res.findings.isEmpty()) "No obvious scam indicators." else res.findings.joinToString("\n• ", "• "))
-                        PolicySafeAdsManager.showInterstitialIfReady(this@MainActivity)
                     }
                 }
 
@@ -95,7 +94,7 @@ class MainActivity : ComponentActivity() {
                         onDismissRequest = { scanResultText = null },
                         title = { Text("Offline Scam Scan Result") },
                         text = { Text(scanResultText!!) },
-                        confirmButton = { Button(onClick = { scanResultText = null }) { Text("OK") } }
+                        confirmButton = { Button(onClick = { scanResultText = null; PolicySafeAdsManager.showInterstitialIfReady(this@MainActivity) }) { Text("OK") } }
                     )
                 }
 
@@ -215,7 +214,7 @@ fun InfiGuardAdaptiveScreen(
     var phoneNumber by remember { mutableStateOf("") }
     var companyLocalOnly by remember { mutableStateOf("") }
     var otpInput by remember { mutableStateOf("") }
-    var shareName by remember { mutableStateOf(true) }
+    var shareName by remember { mutableStateOf(false) }
     var contributeContacts by remember { mutableStateOf(false) }
 
     Column(

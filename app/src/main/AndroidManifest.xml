@@ -42,10 +42,6 @@
             <intent-filter><action android:name="android.telecom.CallRedirectionService" /></intent-filter>
         </service>
 
-        <service android:name=".security.DeliverySmsNotificationListener" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE" android:exported="true">
-            <intent-filter><action android:name="android.service.notification.NotificationListenerService" /></intent-filter>
-        </service>
-
         <receiver android:name=".screening.CallEndReceiver" android:exported="false">
             <intent-filter><action android:name="android.intent.action.PHONE_STATE" /></intent-filter>
         </receiver>
