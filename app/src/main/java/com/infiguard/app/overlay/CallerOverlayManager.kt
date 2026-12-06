@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.*
 import android.widget.Button
@@ -19,7 +21,13 @@ object CallerOverlayManager {
     }
 
     @SuppressLint("ClickableViewAccessibility", "InflateParams")
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     fun show(context: Context, phoneE164: String, displayName: String, isWarning: Boolean, subtitle: String) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { show(context.applicationContext, phoneE164, displayName, isWarning, subtitle) }
+            return
+        }
         if (!Settings.canDrawOverlays(context)) return
         dismiss(context)
 

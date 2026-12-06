@@ -478,6 +478,7 @@ class MainActivity : FragmentActivity() {
                                                         prof
                                                     }
                                                     savedProfile = entity
+                                                    NostrRelayPool.subscribeIncomingBeacons(applicationContext)
                                                     WorkManager.getInstance(this@MainActivity)
                                                         .enqueue(OneTimeWorkRequestBuilder<NostrRelaySyncWorker>().build())
                                                     val trust = SimTenureTracker.computeTrustWeight(nowSec, nowSec)

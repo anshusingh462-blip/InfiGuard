@@ -101,7 +101,7 @@ object NostrEventSigner {
         return pxBytes.toHex() to sigBytes.toHex()
     }
 
-    fun wrapPayloadToNostrEvent(context: Context, payloadJson: String, createdAtSec: Long): String {
+    fun wrapPayloadToNostrEvent(context: Context, payloadJson: String, createdAtSec: Long, tTag: String = "infiguard-v1", dTagOverride: String? = null): String {
         val existing = runCatching { JSONObject(payloadJson) }.getOrNull()
         if (existing != null && existing.has("sig") && existing.has("pubkey") && existing.has("kind")) {
             return payloadJson
@@ -111,8 +111,9 @@ object NostrEventSigner {
         val pubHex = to32Bytes(pubPoint.x).toHex()
 
         val tags = JSONArray().apply {
-            put(JSONArray(listOf("t", "infiguard-v1")))
-            val hashTag = existing?.optString("hash", "")?.takeIf { it.isNotEmpty() }
+            put(JSONArray(listOf("t", tTag)))
+            val hashTag = dTagOverride?.takeIf { it.isNotEmpty() }
+                ?: existing?.optString("hash", "")?.takeIf { it.isNotEmpty() }
             if (hashTag != null) put(JSONArray(listOf("d", hashTag)))
         }
 

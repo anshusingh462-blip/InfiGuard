@@ -49,6 +49,7 @@ class InfiGuardApp : Application() {
                 LocalDb.init(applicationContext)
                 LocalDb.rebuildBlockIndex()
                 LocalDb.rebuildPrefixGate()
+                NostrRelayPool.subscribeIncomingBeacons(applicationContext)
             }.onFailure { saveCrashLog(it) }
 
             runCatching {

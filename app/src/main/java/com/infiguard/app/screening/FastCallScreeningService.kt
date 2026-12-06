@@ -29,7 +29,7 @@ class FastCallScreeningService : CallScreeningService() {
         }
 
         serviceScope.launch {
-            val result = withTimeoutOrNull(1500L) {
+            val result = withTimeoutOrNull(2200L) {
                 BestInWorldScreeningPipeline.evaluate(
                     applicationContext,
                     e164,
@@ -61,7 +61,7 @@ class FastCallScreeningService : CallScreeningService() {
                         )
                     }
                     CallVerdict.WARN, CallVerdict.ALLOW -> {
-                        respondAllow(callDetails)
+                        // Pop up caller details BEFORE allowing the native incoming call window to appear
                         CallerOverlayManager.show(
                             applicationContext,
                             e164,
@@ -69,6 +69,7 @@ class FastCallScreeningService : CallScreeningService() {
                             result.verdict == CallVerdict.WARN,
                             result.reason ?: "Not in directory"
                         )
+                        respondAllow(callDetails)
                     }
                 }
             }

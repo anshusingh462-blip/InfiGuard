@@ -7,7 +7,9 @@ import com.infiguard.app.consensus.CommunityNameResolver
 import com.infiguard.app.crypto.ReportCrypto
 import com.infiguard.app.crypto.SignedSpamReport
 import com.infiguard.app.data.CommunityTagEntity
+import com.infiguard.app.crypto.NumberHasher
 import com.infiguard.app.data.LocalDb
+import com.infiguard.app.overlay.CallerOverlayManager
 import com.infiguard.app.profile.ProfileNameSync
 import com.infiguard.app.profile.SignedCallerName
 import kotlinx.coroutines.CompletableDeferred
@@ -33,6 +35,27 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Persistent 0-RTT WebSocket pool for Nostr relays.
  * Eliminates TCP + TLS 1.3 + WebSocket handshake latency on remote user searches.
  */
+
+object IncomingBeaconCache {
+    private data class BeaconEntry(val name: String, val reason: String, val receivedAtMs: Long)
+    private val cache = ConcurrentHashMap<String, BeaconEntry>()
+
+    fun put(callerHash: String, name: String, reason: String) {
+        if (callerHash.isNotEmpty() && name.isNotEmpty()) {
+            cache[callerHash] = BeaconEntry(name, reason, System.currentTimeMillis())
+        }
+    }
+
+    fun getFresh(callerHash: String): Pair<String, String>? {
+        val e = cache[callerHash] ?: return null
+        if (System.currentTimeMillis() - e.receivedAtMs > 120_000L) {
+            cache.remove(callerHash)
+            return null
+        }
+        return e.name to e.reason
+    }
+}
+
 object NostrRelayPool {
     val relays = listOf(
         "wss://relay.damus.io",
@@ -102,6 +125,86 @@ object NostrRelayPool {
             }
         })
         conn.ws = ws
+    }
+
+
+    @Volatile private var activeBeaconSubId: String? = null
+
+    /**
+     * Subscribes to real-time incoming InfiGuard call beacons (#t=infiguard-call, #d=ownPhoneHash)
+     * so User B's pop-up appears 1-3 seconds BEFORE the cellular call arrives.
+     */
+    fun subscribeIncomingBeacons(context: Context) {
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching {
+                LocalDb.init(context.applicationContext)
+                val ownE164 = LocalDb.getProfile()?.phoneE164 ?: return@launch
+                val ownHash = NumberHasher.hashE164(ownE164) ?: return@launch
+                warmUp()
+                val subId = "in-beacon-$ownHash".take(20)
+                if (activeBeaconSubId == subId) return@launch
+                activeBeaconSubId = subId
+
+                val nowSec = System.currentTimeMillis() / 1000L
+                val filter = JSONObject().apply {
+                    put("kinds", JSONArray(listOf(30078)))
+                    put("#t", JSONArray(listOf("infiguard-call")))
+                    put("#d", JSONArray(listOf(ownHash)))
+                    put("since", nowSec - 30L)
+                }
+                sendQuery(
+                    subId = subId,
+                    filter = filter,
+                    sink = SubSink(
+                        onEvent = { ev ->
+                            val c = runCatching { JSONObject(ev.optString("content")) }.getOrNull() ?: return@SubSink
+                            if (c.optString("type") == "call_beacon") {
+                                val ts = c.optLong("ts", 0L)
+                                if (System.currentTimeMillis() / 1000L - ts <= 90L) {
+                                    val cHash = c.optString("callerHash")
+                                    val name = ProfileNameSync.sanitizeName(c.optString("name"))
+                                    val comp = c.optString("company").takeIf { it.isNotBlank() }
+                                    val reason = if (comp != null) "Incoming InfiGuard Call • $comp" else "Incoming InfiGuard Call"
+                                    if (name.isNotEmpty()) {
+                                        IncomingBeaconCache.put(cHash, name, reason)
+                                        CallerOverlayManager.show(
+                                            context.applicationContext,
+                                            "Incoming Call",
+                                            name,
+                                            false,
+                                            reason
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        onEose = {}
+                    )
+                )
+            }
+        }
+    }
+
+    fun broadcastEvent(signedNostrEventJson: String) {
+        warmUp()
+        val frame = """["EVENT",$signedNostrEventJson]"""
+        for (url in relays) {
+            val conn = pool[url]
+            val ws = conn?.ws
+            if (ws != null && conn.isOpen) {
+                ws.send(frame)
+            } else {
+                client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        webSocket.send(frame)
+                    }
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        val arr = runCatching { JSONArray(text) }.getOrNull() ?: return
+                        if (arr.optString(0) == "OK") webSocket.close(1000, "Sent")
+                    }
+                })
+            }
+        }
     }
 
     fun sendQuery(subId: String, filter: JSONObject, sink: SubSink): List<() -> Unit> {
@@ -227,6 +330,82 @@ class NostrRelaySyncWorker(appContext: Context, params: WorkerParameters) : Coro
                 if (handleIncomingEvent(event, nowSec)) processed++
             }
             processed
+        }
+
+
+        /**
+         * Ultra-fast pre-ring lookup: races direct caller-to-callee InfiGuard beacon (#t=infiguard-call)
+         * AND global directory (#t=infiguard-v1, #d=callerHash) in parallel over 0-RTT WebSockets.
+         * Returns as soon as the 1st matching event arrives (typically 120-350ms, capped at timeoutMs).
+         */
+        suspend fun fastCallLookup(
+            context: Context,
+            callerHash: String,
+            ownPhoneHash: String?,
+            timeoutMs: Long = 1_400L
+        ): Pair<String?, String?> = coroutineScope {
+            LocalDb.init(context.applicationContext)
+            val nowSec = System.currentTimeMillis() / 1000L
+            val subDir = "zc-" + UUID.randomUUID().toString().take(8)
+            val subBeacon = "zb-" + UUID.randomUUID().toString().take(8)
+
+            val dirFilter = JSONObject().apply {
+                put("kinds", JSONArray(listOf(30078)))
+                put("#t", JSONArray(listOf("infiguard-v1")))
+                put("#d", JSONArray(listOf(callerHash)))
+                put("limit", 15)
+            }
+
+            val collected = Collections.synchronizedList(mutableListOf<JSONObject>())
+            val firstMatchSignal = CompletableDeferred<Unit>()
+            val cleanups = mutableListOf<() -> Unit>()
+
+            val sink = SubSink(
+                onEvent = { ev ->
+                    collected.add(ev)
+                    val c = runCatching { JSONObject(ev.optString("content")) }.getOrNull()
+                    val t = c?.optString("type")
+                    if (t == "name" || t == "tag" || t == "call_beacon") {
+                        firstMatchSignal.complete(Unit)
+                    }
+                },
+                onEose = {}
+            )
+
+            cleanups += NostrRelayPool.sendQuery(subDir, dirFilter, sink)
+            if (!ownPhoneHash.isNullOrBlank()) {
+                val beaconFilter = JSONObject().apply {
+                    put("kinds", JSONArray(listOf(30078)))
+                    put("#t", JSONArray(listOf("infiguard-call")))
+                    put("#d", JSONArray(listOf(ownPhoneHash)))
+                    put("since", nowSec - 90L)
+                    put("limit", 5)
+                }
+                cleanups += NostrRelayPool.sendQuery(subBeacon, beaconFilter, sink)
+            }
+
+            withTimeoutOrNull(timeoutMs) {
+                firstMatchSignal.await()
+                delay(60L) // tiny window for any higher-priority profile name arriving alongside tag
+            }
+            cleanups.forEach { it() }
+
+            var beaconName: String? = null
+            var beaconInfo: String? = null
+            for (event in collected.toList()) {
+                val content = runCatching { JSONObject(event.optString("content")) }.getOrNull() ?: continue
+                if (content.optString("type") == "call_beacon" && content.optString("callerHash") == callerHash) {
+                    val n = ProfileNameSync.sanitizeName(content.optString("name"))
+                    if (n.isNotEmpty()) {
+                        beaconName = n
+                        val comp = content.optString("company").takeIf { it.isNotBlank() }
+                        beaconInfo = if (comp != null) "Direct InfiGuard Caller • $comp" else "Direct InfiGuard Caller"
+                    }
+                } else {
+                    handleIncomingEvent(event, nowSec)
+                }
+            }
+            beaconName to beaconInfo
         }
 
         suspend fun syncNow(context: Context, forceFullSync: Boolean = false, targetNumberHash: String? = null): Int = coroutineScope {

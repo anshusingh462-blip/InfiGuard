@@ -10,6 +10,8 @@ import com.infiguard.app.data.LocalDb
 import com.infiguard.app.fast.DeliveryContextCache
 import com.infiguard.app.fast.FastNumberIndex
 import com.infiguard.app.fast.FastPrefixGate
+import com.infiguard.app.sync.IncomingBeaconCache
+import com.infiguard.app.sync.NostrRelaySyncWorker
 
 object BestInWorldScreeningPipeline {
     private val EMERGENCY_NUMBERS = setOf("112", "100", "101", "102", "108", "1930", "911", "999")
@@ -48,14 +50,34 @@ object BestInWorldScreeningPipeline {
             return FastCallScreeningService.ScreenResult(bankVerdict, cnapName, "Warning: Not an official 1600 bank number")
         }
 
-        if (!prefixGate.mightExist(e164)) {
-            return FastCallScreeningService.ScreenResult(CallVerdict.ALLOW, cnapName, if (cnapName != null) "Network Verified (CNAP)" else null)
-        }
-
         val numberHash = NumberHasher.hashE164(e164)
             ?: return FastCallScreeningService.ScreenResult(CallVerdict.ALLOW, cnapName, null)
 
         val nowSec = System.currentTimeMillis() / 1000L
+        var ownerInfo = if (prefixGate.mightExist(e164)) LocalDb.getSyncedCallerNameInfo(numberHash) else null
+        var communityName = if (cnapName == null && ownerInfo == null && prefixGate.mightExist(e164)) {
+            CommunityNameResolver.resolveBestName(LocalDb.getCommunityContactTags(numberHash), nowSec, minVotes = 1)
+        } else null
+
+        val cachedBeacon = IncomingBeaconCache.getFresh(numberHash)
+        var directBeaconName: String? = cachedBeacon?.first
+        var directBeaconReason: String? = cachedBeacon?.second
+
+        // If caller is not yet known locally, race direct InfiGuard call-beacon + Nostr directory BEFORE call UI appears
+        if (directBeaconName == null && ownerInfo == null && communityName == null) {
+            val ownHash = runCatching { LocalDb.getProfile()?.phoneE164?.let { NumberHasher.hashE164(it) } }.getOrNull()
+            val (bName, bReason) = runCatching {
+                NostrRelaySyncWorker.fastCallLookup(context, numberHash, ownHash, timeoutMs = 1_400L)
+            }.getOrDefault(null to null)
+
+            directBeaconName = bName
+            directBeaconReason = bReason
+            ownerInfo = LocalDb.getSyncedCallerNameInfo(numberHash)
+            if (ownerInfo == null && directBeaconName == null) {
+                communityName = CommunityNameResolver.resolveBestName(LocalDb.getCommunityContactTags(numberHash), nowSec, minVotes = 1)
+            }
+        }
+
         var verdict = QuorumEvaluator.evaluate(false, LocalDb.getPeerVotes(numberHash), nowSec)
         if (strictMode && verdict == CallVerdict.WARN) verdict = CallVerdict.AUTO_BLOCK
         if (verdict == CallVerdict.AUTO_BLOCK) {
@@ -63,18 +85,13 @@ object BestInWorldScreeningPipeline {
             return FastCallScreeningService.ScreenResult(CallVerdict.AUTO_BLOCK, null, "High spam quorum")
         }
 
-        val ownerInfo = LocalDb.getSyncedCallerNameInfo(numberHash)
-        val ownerName = ownerInfo?.displayName
-        val communityName = if (cnapName == null && ownerName == null) {
-            CommunityNameResolver.resolveBestName(LocalDb.getCommunityContactTags(numberHash), nowSec)
-        } else null
-
-        val finalName = cnapName ?: ownerName ?: communityName?.displayName
+        val finalName = directBeaconName ?: ownerInfo?.displayName ?: communityName?.displayName ?: cnapName
         val reason = when {
             verdict == CallVerdict.WARN -> "Suspected Spam (Peer Reports)"
-            cnapName != null -> "Network Verified (CNAP)"
+            directBeaconReason != null -> directBeaconReason
             ownerInfo != null -> "Verified InfiGuard Profile"
-            communityName != null -> "Community Suggested (${communityName.confidenceVotes} peers)"
+            communityName != null -> "Other User's Contacts (${communityName.confidenceVotes} match)"
+            cnapName != null -> "Network Verified (CNAP)"
             else -> "Unknown Caller"
         }
         return FastCallScreeningService.ScreenResult(verdict, finalName, reason)
