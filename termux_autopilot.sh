@@ -38,15 +38,26 @@ git config user.email "${GH_USER}@users.noreply.github.com"
 REMOTE_URL="https://x-access-token:${TOKEN}@github.com/${REPO_SLUG}.git"
 git remote add origin "$REMOTE_URL" 2>/dev/null || git remote set-url origin "$REMOTE_URL"
 
-# 4. Auto-increment versionName (1.0.0.0 -> 1.0.0.1 -> 1.0.0.2 ...) & versionCode
+# 4. Persistent incremental version (survives fresh ZIP unzips!)
+COUNTER_FILE="$HOME/.infiguard_build_num"
+LAST_SAVED=0
+[ -f "$COUNTER_FILE" ] && LAST_SAVED=$(cat "$COUNTER_FILE" 2>/dev/null || echo 0)
+
+LAST_DL=$(ls -d /sdcard/Download/InfiGuard/InfiGuard-v1.0.0.* 2>/dev/null | sed -E 's/.*\.([0-9]+)$/\1/' | sort -n | tail -n1 || echo 0)
+[ -z "$LAST_DL" ] && LAST_DL=0
+
 CUR_VER=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
 BASE_VER=$(echo "$CUR_VER" | awk -F. '{print $1"."$2"."$3}')
-LAST_NUM=$(echo "$CUR_VER" | awk -F. '{if (NF>=4) print $4; else print 0}')
-NEXT_NUM=$((LAST_NUM + 1))
-VERSION_NAME="${BASE_VER}.${NEXT_NUM}"
+GRADLE_LAST=$(echo "$CUR_VER" | awk -F. '{if (NF>=4) print $4; else print 0}')
 
-CUR_CODE=$(grep -m1 'versionCode' app/build.gradle.kts | sed -E 's/[^0-9]*([0-9]+).*/\1/')
-NEXT_CODE=$((CUR_CODE + 1))
+MAX_NUM=$LAST_SAVED
+[ "$LAST_DL" -gt "$MAX_NUM" ] && MAX_NUM=$LAST_DL
+[ "$GRADLE_LAST" -gt "$MAX_NUM" ] && MAX_NUM=$GRADLE_LAST
+
+NEXT_NUM=$((MAX_NUM + 1))
+VERSION_NAME="${BASE_VER}.${NEXT_NUM}"
+NEXT_CODE=$NEXT_NUM
+echo "$NEXT_NUM" > "$COUNTER_FILE"
 
 sed -i -E "s/versionCode = [0-9]+/versionCode = ${NEXT_CODE}/" app/build.gradle.kts
 sed -i -E "s/versionName = \"[^\"]+\"/versionName = \"${VERSION_NAME}\"/" app/build.gradle.kts

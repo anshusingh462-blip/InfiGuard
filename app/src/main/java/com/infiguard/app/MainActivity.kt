@@ -48,7 +48,9 @@ import com.infiguard.app.security.OfflinePhishingGuard
 import com.infiguard.app.security.ScreenshotQrScamScanner
 import com.infiguard.app.sync.ContactBookSyncHelper
 import com.infiguard.app.sync.NostrRelaySyncWorker
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 private val InfiDarkColors = darkColorScheme(
@@ -261,39 +263,47 @@ class MainActivity : FragmentActivity() {
                                         onSuccess = {
                                             val nowSec = System.currentTimeMillis() / 1000L
                                             scope.launch {
-                                                val pubHex = KeyManager.getPubKeyHex(applicationContext)
-                                                val priv = KeyManager.getPrivateKey(applicationContext)
-                                                val fp = sim?.let { SimBindingManager.computeSimFingerprint(it, verifiedE164, pubHex) }
-                                                val entity = LocalProfileEntity(
-                                                    displayName = name.ifBlank { "InfiGuard User" },
-                                                    phoneE164 = verifiedE164,
-                                                    company = company.ifBlank { null },
-                                                    jobTitle = null, email = null, googleEmail = gEmail, avatarLocalUri = null,
-                                                    boundSubId = sim?.subscriptionId, boundSlotIndex = sim?.slotIndex,
-                                                    simFingerprint = fp, isPhoneVerified = true, verifiedAt = nowSec,
-                                                    shareNamePublicly = shareName, updatedAt = nowSec
-                                                )
-                                                LocalDb.saveProfile(entity)
-                                                savedProfile = entity
-                                                if (shareName) {
-                                                    val claim = ProfileNameSync.createNameBroadcast(
-                                                        LocalUserProfile(entity.displayName, verifiedE164, verifiedEmail = gEmail ?: "", company = company, shareNamePublicly = true),
-                                                        seq = nowSec, timestampSec = nowSec, pubKeyHex = pubHex, privateKey32Bytes = priv
-                                                    )
-                                                    if (claim != null) {
-                                                        val p20 = FastPrefixGate().prefix20(verifiedE164)
-                                                        val json = JSONObject().apply {
-                                                            put("type", "name"); put("hash", claim.numberHash); put("p20", p20)
-                                                            put("name", claim.displayName); put("email", claim.verifiedEmail); put("seq", claim.seq)
-                                                            put("ts", claim.timestampSec); put("pk", claim.pubKeyHex)
-                                                            put("nonce", claim.powNonce); put("sig", claim.signatureHex)
-                                                        }.toString()
-                                                        LocalDb.enqueueOutboxJson(json, nowSec)
+                                                try {
+                                                    val entity = withContext(Dispatchers.IO) {
+                                                        LocalDb.init(applicationContext)
+                                                        val pubHex = KeyManager.getPubKeyHex(applicationContext)
+                                                        val priv = KeyManager.getPrivateKey(applicationContext)
+                                                        val fp = sim?.let { SimBindingManager.computeSimFingerprint(it, verifiedE164, pubHex) }
+                                                        val prof = LocalProfileEntity(
+                                                            displayName = name.ifBlank { "InfiGuard User" },
+                                                            phoneE164 = verifiedE164,
+                                                            company = company.ifBlank { null },
+                                                            jobTitle = null, email = null, googleEmail = gEmail, avatarLocalUri = null,
+                                                            boundSubId = sim?.subscriptionId, boundSlotIndex = sim?.slotIndex,
+                                                            simFingerprint = fp, isPhoneVerified = true, verifiedAt = nowSec,
+                                                            shareNamePublicly = shareName, updatedAt = nowSec
+                                                        )
+                                                        LocalDb.saveProfile(prof)
+                                                        if (shareName) {
+                                                            val claim = ProfileNameSync.createNameBroadcast(
+                                                                LocalUserProfile(prof.displayName, verifiedE164, verifiedEmail = gEmail ?: "", company = company, shareNamePublicly = true),
+                                                                seq = nowSec, timestampSec = nowSec, pubKeyHex = pubHex, privateKey32Bytes = priv
+                                                            )
+                                                            if (claim != null) {
+                                                                val p20 = FastPrefixGate().prefix20(verifiedE164)
+                                                                val json = JSONObject().apply {
+                                                                    put("type", "name"); put("hash", claim.numberHash); put("p20", p20)
+                                                                    put("name", claim.displayName); put("email", claim.verifiedEmail); put("seq", claim.seq)
+                                                                    put("ts", claim.timestampSec); put("pk", claim.pubKeyHex)
+                                                                    put("nonce", claim.powNonce); put("sig", claim.signatureHex)
+                                                                }.toString()
+                                                                LocalDb.enqueueOutboxJson(json, nowSec)
+                                                            }
+                                                        }
+                                                        prof
                                                     }
+                                                    savedProfile = entity
+                                                    val trust = SimTenureTracker.computeTrustWeight(nowSec, nowSec)
+                                                    statusBanner = "All Features Activated! (${gEmail ?: "SIM"} Bound, Trust ${"%.2f".format(trust)})"
+                                                    selectedTab = 0
+                                                } catch (t: Throwable) {
+                                                    statusBanner = "Activation error: ${t.javaClass.simpleName}: ${t.message}"
                                                 }
-                                                val trust = SimTenureTracker.computeTrustWeight(nowSec, nowSec)
-                                                statusBanner = "All Features Activated! ($gEmail + SIM Bound, Trust ${"%.2f".format(trust)})"
-                                                selectedTab = 0
                                             }
                                         }
                                     )
@@ -310,12 +320,21 @@ class MainActivity : FragmentActivity() {
                                 },
                                 onDeleteMyData = {
                                     scope.launch {
-                                        LocalDb.clearLocalProfileAndInvalidateSim()
-                                        KeyManager.wipeIdentityKey(applicationContext)
-                                        savedProfile = null
-                                        verifiedGoogleEmail = null
-                                        recentCalls = emptyList()
-                                        statusBanner = "All local profile data & SIM binding erased."
+                                        try {
+                                            withContext(Dispatchers.IO) {
+                                                LocalDb.init(applicationContext)
+                                                LocalDb.clearLocalProfileAndInvalidateSim()
+                                                KeyManager.wipeIdentityKey(applicationContext)
+                                                getSharedPreferences("infiguard_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+                                                getSharedPreferences("infiguard_sync_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+                                            }
+                                            savedProfile = null
+                                            verifiedGoogleEmail = null
+                                            recentCalls = emptyList()
+                                            statusBanner = "All local profile data & SIM binding erased."
+                                        } catch (t: Throwable) {
+                                            statusBanner = "Delete error: ${t.javaClass.simpleName}: ${t.message}"
+                                        }
                                     }
                                 }
                             )
@@ -613,7 +632,14 @@ fun ProfileAndSimTab(
         }
 
         OutlinedTextField(value = displayName, onValueChange = { displayName = it }, label = { Text("Public Display Name") }, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(value = phoneNumber, onValueChange = { phoneNumber = it }, label = { Text("Phone (10-digit or +91...)") }, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(
+            value = phoneNumber.ifBlank { "Auto-detected from SIM" },
+            onValueChange = {},
+            readOnly = true,
+            enabled = false,
+            label = { Text("Phone (Auto-Detected & Locked)") },
+            modifier = Modifier.fillMaxWidth()
+        )
         OutlinedTextField(value = companyLocalOnly, onValueChange = { companyLocalOnly = it }, label = { Text("Company / Bio (Local Only)") }, modifier = Modifier.fillMaxWidth())
 
         Row(verticalAlignment = Alignment.CenterVertically) {
