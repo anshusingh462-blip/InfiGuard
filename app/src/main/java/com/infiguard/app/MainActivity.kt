@@ -231,7 +231,12 @@ class MainActivity : FragmentActivity() {
                                 savedProfile = savedProfile,
                                 googleEmail = verifiedGoogleEmail,
                                 onSignInWithGoogle = {
-                                    permLauncher.launch(arrayOf(Manifest.permission.READ_PHONE_STATE, Manifest.permission.READ_PHONE_NUMBERS, Manifest.permission.READ_CONTACTS))
+                                    val hasPhonePerm = androidx.core.content.ContextCompat.checkSelfPermission(
+                                        this@MainActivity, Manifest.permission.READ_PHONE_STATE
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (!hasPhonePerm) {
+                                        showContactsDisclosure = true
+                                    }
                                     googleSignInLauncher.launch(GoogleAccountHelper.createGoogleSignInIntent())
                                 },
                                 statusBanner = statusBanner,
@@ -538,6 +543,7 @@ fun ProfileAndSimTab(
 ) {
     var displayName by remember { mutableStateOf(savedProfile?.displayName ?: "") }
     var phoneNumber by remember { mutableStateOf(savedProfile?.phoneE164 ?: "") }
+    var selectedSimIdx by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(sims, selectedSimIdx) {
         val detected = sims.getOrNull(selectedSimIdx)?.simNumberHint
@@ -553,7 +559,6 @@ fun ProfileAndSimTab(
     var companyLocalOnly by remember { mutableStateOf(savedProfile?.company ?: "") }
     var shareName by remember { mutableStateOf(savedProfile?.shareNamePublicly ?: false) }
     var contributeContacts by remember { mutableStateOf(false) }
-    var selectedSimIdx by remember { mutableIntStateOf(0) }
     val ctxProfile = LocalContext.current
     val guardianId = remember(savedProfile) { KeyManager.getPubKeyHex(ctxProfile).take(16).uppercase() }
 
