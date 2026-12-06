@@ -39,6 +39,7 @@ import com.infiguard.app.ads.TestBannerAd
 import com.infiguard.app.crypto.KeyManager
 import com.infiguard.app.crypto.NumberHasher
 import com.infiguard.app.data.CallHistoryEntity
+import com.infiguard.app.data.CallLogSyncHelper
 import com.infiguard.app.data.LocalDb
 import com.infiguard.app.data.LocalProfileEntity
 import com.infiguard.app.fast.ContactAllowlistCache
@@ -110,12 +111,14 @@ class MainActivity : FragmentActivity() {
                 onPermissionsUpdated = {
                     if (hasTelephony) activeSims = SimBindingManager.getActiveSims(this@MainActivity)
                     scope.launch(Dispatchers.IO) { ContactAllowlistCache.refreshAsync(applicationContext) }
+                    scope.launch { recentCalls = CallLogSyncHelper.loadMergedCallLog(applicationContext) }
                 }
                 LaunchedEffect(Unit) {
                     if (hasTelephony) activeSims = SimBindingManager.getActiveSims(this@MainActivity)
                     if (androidx.core.content.ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) {
                         withContext(Dispatchers.IO) { ContactAllowlistCache.refreshAsync(applicationContext) }
                     }
+                    recentCalls = CallLogSyncHelper.loadMergedCallLog(applicationContext)
                     savedProfile = runCatching { LocalDb.getProfile() }.getOrNull()
                     if (verifiedGoogleEmail == null) verifiedGoogleEmail = savedProfile?.googleEmail
                     if (savedProfile?.isPhoneVerified != true && savedProfile?.googleEmail.isNullOrBlank()) {
@@ -124,7 +127,7 @@ class MainActivity : FragmentActivity() {
                     profileLoaded = true
                 }
                 LaunchedEffect(selectedTab) {
-                    recentCalls = LocalDb.getRecentScreenedCalls()
+                    recentCalls = CallLogSyncHelper.loadMergedCallLog(applicationContext)
                     savedProfile = runCatching { LocalDb.getProfile() }.getOrNull()
                     if (verifiedGoogleEmail == null) verifiedGoogleEmail = savedProfile?.googleEmail
                 }
@@ -175,11 +178,11 @@ class MainActivity : FragmentActivity() {
                 if (showContactsDisclosure) {
                     AlertDialog(
                         onDismissRequest = { showContactsDisclosure = false },
-                        title = { Text("Contacts & SIM Disclosure") },
+                        title = { Text("Contacts, Call Log & SIM Disclosure") },
                         text = {
                             Text(
-                                "InfiGuard reads Contacts locally in RAM so saved contacts are never blocked. " +
-                                "Your raw phonebook is never uploaded. Opting in to Community Sync shares only salted Argon2id hashes and sanitized labels."
+                                "InfiGuard reads Contacts and Call Log locally on your device so saved contacts are never blocked and recent unknown numbers appear in your in-app Call Log. " +
+                                "Your raw phonebook and call history are never uploaded."
                             )
                         },
                         confirmButton = {
@@ -187,6 +190,7 @@ class MainActivity : FragmentActivity() {
                                 showContactsDisclosure = false
                                 permLauncher.launch(arrayOf(
                                     Manifest.permission.READ_CONTACTS,
+                                    Manifest.permission.READ_CALL_LOG,
                                     Manifest.permission.READ_PHONE_STATE,
                                     Manifest.permission.READ_PHONE_NUMBERS
                                 ))
@@ -521,8 +525,9 @@ class MainActivity : FragmentActivity() {
                             3 -> CallLogTab(
                                 recentCalls = recentCalls,
                                 onInspectCall = inspectUnknownNumberWithAd,
+                                onRequestCallLogPerm = { showContactsDisclosure = true },
                                 onRefreshCalls = {
-                                    scope.launch { recentCalls = LocalDb.getRecentScreenedCalls() }
+                                    scope.launch { recentCalls = CallLogSyncHelper.loadMergedCallLog(applicationContext) }
                                 }
                             )
                         }
@@ -936,7 +941,11 @@ fun CallLogItemCard(call: CallHistoryEntity, onInspectCall: (String) -> Unit) {
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(call.displayName, fontWeight = FontWeight.SemiBold)
-                Text("${call.phoneE164} • ${call.verdict}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                val formattedTime = remember(call.timestampSec) {
+                    java.text.SimpleDateFormat("dd MMM, hh:mm a", java.util.Locale.getDefault())
+                        .format(java.util.Date(call.timestampSec * 1000L))
+                }
+                Text("${call.phoneE164} • ${call.verdict} • $formattedTime", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
                 Text(
                     if (isUnknown) "Tap to Find Info (Watch Ad)" else "Tap to Refresh Info (Watch Ad)",
                     style = MaterialTheme.typography.labelSmall,
@@ -956,8 +965,13 @@ fun CallLogItemCard(call: CallHistoryEntity, onInspectCall: (String) -> Unit) {
 fun CallLogTab(
     recentCalls: List<CallHistoryEntity>,
     onInspectCall: (String) -> Unit,
+    onRequestCallLogPerm: () -> Unit,
     onRefreshCalls: () -> Unit
 ) {
+    val ctx = LocalContext.current
+    val hasCallLogPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+        ctx, Manifest.permission.READ_CALL_LOG
+    ) == PackageManager.PERMISSION_GRANTED
     var filterMode by remember { mutableIntStateOf(0) }
     val filtered = remember(recentCalls, filterMode) {
         when (filterMode) {
@@ -980,9 +994,14 @@ fun CallLogTab(
             FilterChip(selected = filterMode == 1, onClick = { filterMode = 1 }, label = { Text("Unknown") })
             FilterChip(selected = filterMode == 2, onClick = { filterMode = 2 }, label = { Text("Spam") })
         }
+        if (!hasCallLogPerm) {
+            Button(onClick = onRequestCallLogPerm, modifier = Modifier.fillMaxWidth()) {
+                Text("Allow Phone Call Log Access")
+            }
+        }
         if (filtered.isEmpty()) {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
-                Text("No matching calls logged yet. Ensure Call Shield is enabled on the Shield tab.", modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                Text("No matching calls logged yet. Allow Phone Call Log Access above or enable Call Shield on the Shield tab.", modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
             }
         } else {
             filtered.forEach { call ->

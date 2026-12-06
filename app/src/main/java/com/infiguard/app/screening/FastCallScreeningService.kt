@@ -25,6 +25,9 @@ class FastCallScreeningService : CallScreeningService() {
         val e164 = NumberHasher.normalizeToE164(rawNumber) ?: return respondAllow(callDetails)
 
         if (FastNumberIndex.contains(ContactAllowlistCache.sortedIndex, FastNumberIndex.packE164ToLong(e164))) {
+            serviceScope.launch {
+                runCatching { LocalDb.logScreenedCall(e164, "Saved Contact", "ALLOW", "In Contacts") }
+            }
             return respondAllow(callDetails)
         }
 
