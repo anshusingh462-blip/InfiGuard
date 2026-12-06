@@ -36,6 +36,7 @@
         </activity>
 
         <activity android:name=".overlay.SuggestNameDialogActivity" android:exported="false" android:theme="@android:style/Theme.Material.Dialog" />
+        <activity android:name=".overlay.CallDetailPopupActivity" android:exported="false" android:theme="@android:style/Theme.Material.Dialog" />
 
         <service android:name=".screening.FastCallScreeningService" android:permission="android.permission.BIND_SCREENING_SERVICE" android:exported="true">
             <intent-filter><action android:name="android.telecom.CallScreeningService" /></intent-filter>

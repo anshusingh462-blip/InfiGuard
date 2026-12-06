@@ -6,7 +6,11 @@ import com.infiguard.app.consensus.CommunityNameResolver
 import com.infiguard.app.crypto.NumberHasher
 import com.infiguard.app.data.CommunityTagEntity
 import com.infiguard.app.data.LocalDb
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
 import com.infiguard.app.fast.FastPrefixGate
+import com.infiguard.app.screening.CallerSearchEngine
+import com.infiguard.app.sync.NostrRelaySyncWorker
 import kotlinx.coroutines.*
 import org.json.JSONObject
 
@@ -39,7 +43,9 @@ object AfterCallNameSuggester {
                 put("ts", nowSec)
                 put("pk", pubKeyHex)
             }.toString()
+            CallerSearchEngine.invalidateHotCache(e164)
             LocalDb.enqueueOutboxJson(payloadJson, nowSec)
+            WorkManager.getInstance(context.applicationContext).enqueue(OneTimeWorkRequestBuilder<NostrRelaySyncWorker>().build())
         }
     }
 

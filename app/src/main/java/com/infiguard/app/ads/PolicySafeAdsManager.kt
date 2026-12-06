@@ -168,6 +168,7 @@ fun PopupNativeAd(modifier: Modifier = Modifier) {
                         adView.addView(card)
                         adView.setNativeAd(nativeAd)
 
+                        fallbackBanner.destroy()
                         container.removeAllViews()
                         container.addView(adView)
                     }

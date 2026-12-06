@@ -10,6 +10,8 @@ import com.infiguard.app.crypto.NumberHasher
 import com.infiguard.app.crypto.SignedSpamReport
 import com.infiguard.app.fast.FastNumberIndex
 import com.infiguard.app.fast.FastPrefixGate
+import com.infiguard.app.screening.CallerSearchEngine
+import com.infiguard.app.screening.ProtectedServicesRegistry
 import com.infiguard.app.profile.SignedCallerName
 import kotlinx.coroutines.*
 
@@ -309,11 +311,13 @@ object LocalDb {
     suspend fun searchNames(query: String): List<String> = (dao().searchSyncedNames(query) + dao().searchCommunityLabels(query)).distinct()
 
     fun addLocalBlockAsync(e164: String) {
+        if (ProtectedServicesRegistry.isProtectedNumber(e164)) return
         ioScope.launch {
             val hash = NumberHasher.hashE164(e164) ?: return@launch
             val packed = FastNumberIndex.packE164ToLong(e164)
             dao().insertBlock(LocalBlockEntity(hash, packed, System.currentTimeMillis() / 1000L))
             rebuildBlockIndex()
+            CallerSearchEngine.invalidateHotCache(e164)
         }
     }
 

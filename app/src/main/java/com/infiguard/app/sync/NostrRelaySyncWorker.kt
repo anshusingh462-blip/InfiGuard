@@ -46,6 +46,8 @@ object IncomingBeaconCache {
         }
     }
 
+    fun clear() { cache.clear() }
+
     fun getFresh(callerHash: String): Pair<String, String>? {
         val e = cache[callerHash] ?: return null
         if (System.currentTimeMillis() - e.receivedAtMs > 120_000L) {

@@ -2,6 +2,7 @@ package com.infiguard.app.overlay
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Handler
@@ -72,6 +73,15 @@ object CallerOverlayManager {
             }
         }
 
+        view.findViewById<Button>(R.id.btnDetails).setOnClickListener {
+            dismiss(context)
+            context.startActivity(Intent(context, CallDetailPopupActivity::class.java).apply {
+                putExtra("extra_e164", phoneE164)
+                putExtra("extra_name", displayName)
+                putExtra("extra_subtitle", subtitle)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+        }
         view.findViewById<Button>(R.id.btnDismiss).setOnClickListener { dismiss(context) }
         view.findViewById<Button>(R.id.btnLocalBlock).setOnClickListener {
             LocalDb.addLocalBlockAsync(phoneE164)

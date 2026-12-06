@@ -50,6 +50,8 @@ import com.infiguard.app.screening.CallerSearchResult
 import com.infiguard.app.security.OfflinePhishingGuard
 import com.infiguard.app.security.ScreenshotQrScamScanner
 import com.infiguard.app.sync.ContactBookSyncHelper
+import com.infiguard.app.sync.IncomingBeaconCache
+import com.infiguard.app.sync.NostrEventSigner
 import com.infiguard.app.sync.NostrRelayPool
 import com.infiguard.app.sync.NostrRelaySyncWorker
 import kotlinx.coroutines.Dispatchers
@@ -208,10 +210,13 @@ class MainActivity : FragmentActivity() {
                         onDismissRequest = { showContactSyncConfirm = false },
                         title = { Text("Confirm Contact Sync") },
                         text = {
-                            Text(
-                                "InfiGuard will refresh your local contact cache and share only salted Argon2id number hashes " +
-                                "with sanitized labels to the decentralized Nostr directory. Raw phone numbers are never uploaded."
-                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    "InfiGuard will refresh your local contact cache and share only salted Argon2id number hashes " +
+                                    "with sanitized labels to the decentralized Nostr directory. Raw phone numbers are never uploaded."
+                                )
+                                PopupNativeAd()
+                            }
                         },
                         confirmButton = {
                             Button(onClick = {
@@ -303,7 +308,12 @@ class MainActivity : FragmentActivity() {
                     AlertDialog(
                         onDismissRequest = { scanResultText = null },
                         title = { Text("Offline Scam Scan Result") },
-                        text = { Text(scanResultText!!) },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(scanResultText!!)
+                                PopupNativeAd()
+                            }
+                        },
                         confirmButton = {
                             Button(onClick = {
                                 scanResultText = null
@@ -507,7 +517,27 @@ class MainActivity : FragmentActivity() {
                                         try {
                                             withContext(Dispatchers.IO) {
                                                 LocalDb.init(applicationContext)
+                                                runCatching {
+                                                    val prof = LocalDb.getProfile()
+                                                    if (prof != null) {
+                                                        val h = NumberHasher.hashE164(prof.phoneE164)
+                                                        if (h != null) {
+                                                            val nowSec = System.currentTimeMillis() / 1000L
+                                                            val unlistPayload = JSONObject().apply {
+                                                                put("type", "unlist")
+                                                                put("hash", h)
+                                                                put("ts", nowSec)
+                                                            }.toString()
+                                                            val signedUnlist = NostrEventSigner.wrapPayloadToNostrEvent(
+                                                                applicationContext, unlistPayload, nowSec, tTag = "infiguard-v1", dTagOverride = h
+                                                            )
+                                                            NostrRelayPool.broadcastEvent(signedUnlist)
+                                                        }
+                                                    }
+                                                }
                                                 LocalDb.clearLocalProfileAndInvalidateSim()
+                                                CallerSearchEngine.invalidateHotCache()
+                                                IncomingBeaconCache.clear()
                                                 KeyManager.wipeIdentityKey(applicationContext)
                                                 getSharedPreferences("infiguard_prefs", Context.MODE_PRIVATE).edit().clear().commit()
                                                 getSharedPreferences("infiguard_sync_prefs", Context.MODE_PRIVATE).edit().clear().commit()

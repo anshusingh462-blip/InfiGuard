@@ -43,6 +43,17 @@ object CallerSearchEngine {
             }
 
             // 1. Check own registered profile on this device (instant)
+            ProtectedServicesRegistry.getProtectedLabel(e164)?.let { protectedLabel ->
+                return listOf(
+                    CallerSearchResult(
+                        query = e164,
+                        matchedName = protectedLabel,
+                        statusLabel = "Protected Official Service (Cannot Be Flagged)",
+                        details = "Number: $e164 • Official Govt / Banking / Essential Service"
+                    )
+                )
+            }
+
             val ownProfile = runCatching { LocalDb.getProfile() }.getOrNull()
             if (ownProfile != null && ownProfile.phoneE164 == e164) {
                 val badge = if (!ownProfile.googleEmail.isNullOrBlank()) "Google & SIM Verified" else "SIM Verified"

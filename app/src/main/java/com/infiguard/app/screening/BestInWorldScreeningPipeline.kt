@@ -24,10 +24,9 @@ object BestInWorldScreeningPipeline {
         localBlockIndex: LongArray,
         prefixGate: FastPrefixGate
     ): FastCallScreeningService.ScreenResult {
-        // 0. Hard-allow emergency & cyber-fraud helplines (legal safety mandate)
-        val digitsOnly = e164.filter { it.isDigit() }
-        if (digitsOnly in EMERGENCY_NUMBERS) {
-            return FastCallScreeningService.ScreenResult(CallVerdict.ALLOW, "Emergency / Helpline", null)
+        // 0. Hard-allow Government, Official Banking (1600/1800), and Essential Services (cannot be flagged)
+        ProtectedServicesRegistry.getProtectedLabel(e164)?.let { protectedLabel ->
+            return FastCallScreeningService.ScreenResult(CallVerdict.ALLOW, protectedLabel, "Protected Official Service")
         }
 
         val packed = FastNumberIndex.packE164ToLong(e164)

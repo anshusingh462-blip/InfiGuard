@@ -15,7 +15,12 @@ import com.infiguard.app.crypto.KeyManager
 import com.infiguard.app.crypto.NumberHasher
 import com.infiguard.app.crypto.ReportCrypto
 import com.infiguard.app.data.LocalDb
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
 import com.infiguard.app.fast.FastPrefixGate
+import com.infiguard.app.screening.CallerSearchEngine
+import com.infiguard.app.screening.ProtectedServicesRegistry
+import com.infiguard.app.sync.NostrRelaySyncWorker
 import kotlinx.coroutines.*
 import org.json.JSONObject
 
@@ -54,6 +59,7 @@ object PostCallOverlayManager {
         }
 
         view.findViewById<Button>(R.id.btnPostReportSpam).setOnClickListener {
+            if (ProtectedServicesRegistry.isProtectedNumber(model.e164)) { dismiss(context); return@setOnClickListener }
             bgScope.launch {
                 if (!LocalDb.isMailAndSimVerified()) return@launch
                 val hash = NumberHasher.hashE164(model.e164) ?: return@launch
@@ -67,7 +73,11 @@ object PostCallOverlayManager {
                     put("cat", report.category); put("ts", report.timestampSec)
                     put("pk", report.pubKeyHex); put("nonce", report.powNonce); put("sig", report.signatureHex)
                 }.toString()
+                LocalDb.insertVerifiedSpamReport(report, p20)
+                LocalDb.prefixGate.add(p20)
+                CallerSearchEngine.invalidateHotCache(model.e164)
                 LocalDb.enqueueOutboxJson(json, report.timestampSec)
+                WorkManager.getInstance(context.applicationContext).enqueue(OneTimeWorkRequestBuilder<NostrRelaySyncWorker>().build())
             }
             dismiss(context)
         }

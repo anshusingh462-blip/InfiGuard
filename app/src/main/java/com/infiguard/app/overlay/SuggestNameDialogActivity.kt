@@ -9,6 +9,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.infiguard.app.ads.PopupNativeAd
 import com.infiguard.app.crypto.KeyManager
 
 class SuggestNameDialogActivity : ComponentActivity() {
@@ -34,6 +35,7 @@ class SuggestNameDialogActivity : ComponentActivity() {
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
+                            PopupNativeAd()
                         }
                     },
                     confirmButton = {
