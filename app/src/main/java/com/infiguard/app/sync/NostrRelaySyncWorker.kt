@@ -362,7 +362,7 @@ class NostrRelaySyncWorker(appContext: Context, params: WorkerParameters) : Coro
             val firstMatchSignal = CompletableDeferred<Unit>()
             val cleanups = mutableListOf<() -> Unit>()
 
-            val sink = SubSink(
+            val sink = NostrRelayPool.SubSink(
                 onEvent = { ev ->
                     collected.add(ev)
                     val c = runCatching { JSONObject(ev.optString("content")) }.getOrNull()
