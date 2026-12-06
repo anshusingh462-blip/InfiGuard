@@ -219,18 +219,21 @@ class MainActivity : FragmentActivity() {
                                     showContactsDisclosure = true
                                     statusBanner = "Please allow Contacts permission first, then tap Sync Contacts again."
                                 } else {
-                                    PolicySafeAdsManager.showRewardedForDeepSync(this@MainActivity) {
-                                        statusBanner = "Syncing contacts & directory over Nostr..."
-                                        scope.launch {
-                                            val (cached, queued, synced) = withContext(Dispatchers.IO) {
-                                                ContactAllowlistCache.refreshAsync(applicationContext)
-                                                val q = ContactBookSyncHelper.syncOptedInContactsToOutbox(applicationContext)
-                                                val s = NostrRelaySyncWorker.syncNow(applicationContext, forceFullSync = true)
-                                                Triple(ContactAllowlistCache.sortedIndex.size, q, s)
+                                    PolicySafeAdsManager.showRewardedForDeepSync(
+                                        activity = this@MainActivity,
+                                        onRewardEarned = {
+                                            statusBanner = "Syncing contacts & directory over Nostr..."
+                                            scope.launch {
+                                                val (cached, queued, synced) = withContext(Dispatchers.IO) {
+                                                    ContactAllowlistCache.refreshAsync(applicationContext)
+                                                    val q = ContactBookSyncHelper.syncOptedInContactsToOutbox(applicationContext)
+                                                    val s = NostrRelaySyncWorker.syncNow(applicationContext, forceFullSync = true)
+                                                    Triple(ContactAllowlistCache.sortedIndex.size, q, s)
+                                                }
+                                                statusBanner = "Contacts synced: $cached cached, $queued queued, $synced relay records fetched."
                                             }
-                                            statusBanner = "Contacts synced: $cached cached, $queued queued, $synced relay records fetched."
                                         }
-                                    }
+                                    )
                                 }
                             }) { Text("Confirm & Sync") }
                         },
@@ -898,8 +901,92 @@ fun ProfileAndSimTab(
             }
         }
 
+        Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Recent Call Log Activity", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                if (recentCalls.isEmpty()) {
+                    Text("No screened calls logged yet.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                } else {
+                    recentCalls.take(4).forEach { call ->
+                        CallLogItemCard(call = call, onInspectCall = onInspectCall)
+                    }
+                }
+            }
+        }
+
         OutlinedButton(onClick = onDeleteMyData, modifier = Modifier.fillMaxWidth()) {
             Text("Delete All Local Data & Unlist")
+        }
+    }
+}
+
+@Composable
+fun CallLogItemCard(call: CallHistoryEntity, onInspectCall: (String) -> Unit) {
+    val isUnknown = call.displayName.contains("Unknown", ignoreCase = true)
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth().clickable { onInspectCall(call.phoneE164) }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(call.displayName, fontWeight = FontWeight.SemiBold)
+                Text("${call.phoneE164} • ${call.verdict}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                Text(
+                    if (isUnknown) "Tap to Find Info (Watch Ad)" else "Tap to Refresh Info (Watch Ad)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            if (call.verdict != "AUTO_BLOCK") {
+                IconButton(onClick = { LocalDb.addLocalBlockAsync(call.phoneE164) }) {
+                    Icon(Icons.Rounded.Block, contentDescription = "Block", tint = MaterialTheme.colorScheme.error)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun CallLogTab(
+    recentCalls: List<CallHistoryEntity>,
+    onInspectCall: (String) -> Unit,
+    onRefreshCalls: () -> Unit
+) {
+    var filterMode by remember { mutableIntStateOf(0) }
+    val filtered = remember(recentCalls, filterMode) {
+        when (filterMode) {
+            1 -> recentCalls.filter { it.displayName.contains("Unknown", ignoreCase = true) }
+            2 -> recentCalls.filter { it.verdict == "AUTO_BLOCK" || it.verdict == "WARN" }
+            else -> recentCalls
+        }
+    }
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("Screened Call Log", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            TextButton(onClick = onRefreshCalls) { Text("Refresh") }
+        }
+        Text("Tap any unknown number to watch a Rewarded Ad and search the decentralized directory.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(selected = filterMode == 0, onClick = { filterMode = 0 }, label = { Text("All (${recentCalls.size})") })
+            FilterChip(selected = filterMode == 1, onClick = { filterMode = 1 }, label = { Text("Unknown") })
+            FilterChip(selected = filterMode == 2, onClick = { filterMode = 2 }, label = { Text("Spam") })
+        }
+        if (filtered.isEmpty()) {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                Text("No matching calls logged yet. Ensure Call Shield is enabled on the Shield tab.", modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+            }
+        } else {
+            filtered.forEach { call ->
+                CallLogItemCard(call = call, onInspectCall = onInspectCall)
+            }
         }
     }
 }

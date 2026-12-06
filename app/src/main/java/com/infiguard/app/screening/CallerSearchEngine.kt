@@ -62,7 +62,7 @@ object CallerSearchEngine {
             val inContacts = FastNumberIndex.contains(ContactAllowlistCache.sortedIndex, packed)
 
             // 3. O(1) 128KB L2-cache FastPrefixGate check before hitting Argon2id + SQLCipher
-            val maybeInDb = LocalDb.prefixGate.mightContain(e164)
+            val maybeInDb = LocalDb.prefixGate.mightExist(e164)
             if (!maybeInDb && !isBlocked) {
                 val res = if (inContacts) {
                     CallerSearchResult(e164, "Saved in Your Contacts", "Allowed (Saved Contact)", "Number: $e164 • In Contacts: Yes")
