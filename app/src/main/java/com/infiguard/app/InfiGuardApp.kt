@@ -69,7 +69,7 @@ class InfiGuardApp : Application() {
 
     private fun saveCrashLog(t: Throwable) {
         runCatching {
-            val dir = getExternalFilesDir(null) ?: filesDir
+            val dir = filesDir
             File(dir, "last_crash.txt").writeText(t.stackTraceToString())
         }
     }

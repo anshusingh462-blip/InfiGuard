@@ -63,7 +63,8 @@ object BestInWorldScreeningPipeline {
             return FastCallScreeningService.ScreenResult(CallVerdict.AUTO_BLOCK, null, "High spam quorum")
         }
 
-        val ownerName = LocalDb.getSyncedCallerName(numberHash)
+        val ownerInfo = LocalDb.getSyncedCallerNameInfo(numberHash)
+        val ownerName = ownerInfo?.displayName
         val communityName = if (cnapName == null && ownerName == null) {
             CommunityNameResolver.resolveBestName(LocalDb.getCommunityContactTags(numberHash), nowSec)
         } else null
@@ -72,7 +73,7 @@ object BestInWorldScreeningPipeline {
         val reason = when {
             verdict == CallVerdict.WARN -> "Suspected Spam (Peer Reports)"
             cnapName != null -> "Network Verified (CNAP)"
-            ownerName != null -> "Verified Profile Name"
+            ownerInfo != null -> if (!ownerInfo.verifiedEmail.isNullOrBlank()) "Verified: ${ownerInfo.verifiedEmail}" else "Verified Profile"
             communityName != null -> "Community Suggested (${communityName.confidenceVotes} peers)"
             else -> "Unknown Caller"
         }

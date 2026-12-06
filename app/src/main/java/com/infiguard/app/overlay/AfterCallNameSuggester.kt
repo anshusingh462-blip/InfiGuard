@@ -22,6 +22,7 @@ object AfterCallNameSuggester {
     ) {
         val cleanName = CommunityNameResolver.cleanContactLabel(rawSuggestedName) ?: return
         scope.launch {
+            if (!LocalDb.isMailAndSimVerified()) return@launch
             val prefix20 = FastPrefixGate().prefix20(e164)
             val numberHash = NumberHasher.hashE164(e164) ?: return@launch
             val nowSec = System.currentTimeMillis() / 1000L

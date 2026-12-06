@@ -34,7 +34,8 @@ object CallerSearchEngine {
             val hash = NumberHasher.hashE164(e164) ?: return emptyList()
             val nowSec = System.currentTimeMillis() / 1000L
             val verdict = QuorumEvaluator.evaluate(false, LocalDb.getPeerVotes(hash), nowSec)
-            val ownerName = LocalDb.getSyncedCallerName(hash)
+            val ownerInfo = LocalDb.getSyncedCallerNameInfo(hash)
+            val ownerName = ownerInfo?.displayName
             val commName = if (ownerName == null) {
                 CommunityNameResolver.resolveBestName(LocalDb.getCommunityContactTags(hash), nowSec)?.displayName
             } else null
@@ -43,7 +44,7 @@ object CallerSearchEngine {
             val status = when (verdict) {
                 CallVerdict.AUTO_BLOCK -> "High Spam Risk (Auto-Block)"
                 CallVerdict.WARN -> "Suspected Spam (Peer Reports)"
-                CallVerdict.ALLOW -> if (ownerName != null) "Verified Profile" else if (commName != null) "Community Suggested" else "No reports found"
+                CallVerdict.ALLOW -> if (ownerInfo != null) "Verified: ${ownerInfo.verifiedEmail ?: "Profile"}" else if (commName != null) "Community Suggested" else "No reports found"
             }
             return listOf(CallerSearchResult(e164, title, status))
         }

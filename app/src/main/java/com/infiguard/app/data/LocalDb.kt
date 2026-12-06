@@ -21,6 +21,7 @@ data class LocalProfileEntity(
     val company: String?,
     val jobTitle: String?,
     val email: String?,
+    val googleEmail: String?,
     val avatarLocalUri: String?,
     val boundSubId: Int?,
     val boundSlotIndex: Int?,
@@ -56,6 +57,7 @@ data class PeerReportEntity(
 data class SyncedCallerNameEntity(
     @PrimaryKey val numberHash: String,
     val displayName: String,
+    val verifiedEmail: String?,
     val ownerPubkey: String,
     val prefix20: Int,
     val seq: Long,
@@ -103,6 +105,7 @@ data class SyncOutboxEntity(
 )
 
 data class NameMeta(val ownerPubKey: String, val seq: Long)
+data class SyncedNameInfo(val displayName: String, val verifiedEmail: String?)
 
 @Dao
 interface InfiGuardDao {
@@ -130,8 +133,8 @@ interface InfiGuardDao {
     @Query("SELECT DISTINCT label FROM community_contact_tags WHERE LOWER(label) LIKE '%' || LOWER(:q) || '%' LIMIT 10")
     suspend fun searchCommunityLabels(q: String): List<String>
 
-    @Query("SELECT displayName FROM synced_caller_names WHERE numberHash = :hash LIMIT 1")
-    suspend fun getSyncedName(hash: String): String?
+    @Query("SELECT displayName, verifiedEmail FROM synced_caller_names WHERE numberHash = :hash LIMIT 1")
+    suspend fun getSyncedNameInfo(hash: String): SyncedNameInfo?
 
     @Query("SELECT ownerPubkey AS ownerPubKey, seq FROM synced_caller_names WHERE numberHash = :hash LIMIT 1")
     suspend fun getNameMeta(hash: String): NameMeta?
@@ -196,7 +199,7 @@ interface InfiGuardDao {
         LocalProfileEntity::class, LocalBlockEntity::class, PeerReportEntity::class,
         SyncedCallerNameEntity::class, CommunityTagEntity::class, SyncOutboxEntity::class, CallHistoryEntity::class, PendingApprovalEntity::class
     ],
-    version = 3,
+    version = 5,
     exportSchema = false
 )
 abstract class InfiGuardDatabase : RoomDatabase() {
@@ -250,7 +253,12 @@ object LocalDb {
     suspend fun deletePendingApproval(fromPubkey: String) = dao().deletePendingApproval(fromPubkey)
     suspend fun markProfileVerified(nowSec: Long) = dao().markProfileVerified(nowSec)
     suspend fun getPeerVotes(hash: String) = dao().getPeerVotes(hash)
-    suspend fun getSyncedCallerName(hash: String) = dao().getSyncedName(hash)
+    suspend fun getSyncedCallerNameInfo(hash: String): SyncedNameInfo? = dao().getSyncedNameInfo(hash)
+    suspend fun getSyncedCallerName(hash: String): String? = dao().getSyncedNameInfo(hash)?.displayName
+    suspend fun isMailAndSimVerified(): Boolean {
+        val p = runCatching { dao().getProfile() }.getOrNull() ?: return false
+        return p.isPhoneVerified && !p.googleEmail.isNullOrBlank()
+    }
     suspend fun getExistingNameMeta(hash: String) = dao().getNameMeta(hash)
     suspend fun getCommunityContactTags(hash: String) = dao().getCommunityTags(hash)
     suspend fun searchNames(query: String): List<String> = (dao().searchSyncedNames(query) + dao().searchCommunityLabels(query)).distinct()
@@ -285,7 +293,7 @@ object LocalDb {
     fun upsertSyncedCallerName(claim: SignedCallerName, prefix20: Int) {
         ioScope.launch {
             dao().upsertSyncedName(
-                SyncedCallerNameEntity(claim.numberHash, claim.displayName, claim.pubKeyHex, prefix20, claim.seq, claim.timestampSec)
+                SyncedCallerNameEntity(claim.numberHash, claim.displayName, claim.verifiedEmail, claim.pubKeyHex, prefix20, claim.seq, claim.timestampSec)
             )
         }
     }

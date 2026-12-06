@@ -39,7 +39,6 @@ import com.infiguard.app.crypto.KeyManager
 import com.infiguard.app.data.CallHistoryEntity
 import com.infiguard.app.data.LocalDb
 import com.infiguard.app.data.LocalProfileEntity
-import com.infiguard.app.data.PendingApprovalEntity
 import com.infiguard.app.fast.ContactAllowlistCache
 import com.infiguard.app.fast.FastPrefixGate
 import com.infiguard.app.profile.*
@@ -67,6 +66,10 @@ private val InfiDarkColors = darkColorScheme(
 class MainActivity : FragmentActivity() {
     private val roleLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {}
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {}
+    private var onGoogleAccountPicked: ((String) -> Unit)? = null
+    private val googleSignInLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        GoogleAccountHelper.extractGoogleEmail(res.data)?.let { email -> onGoogleAccountPicked?.invoke(email) }
+    }
     private var onScanImagePicked: ((Uri) -> Unit)? = null
     private val imagePicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) onScanImagePicked?.invoke(uri)
@@ -88,13 +91,29 @@ class MainActivity : FragmentActivity() {
                 var statusBanner by remember { mutableStateOf<String?>(null) }
                 var recentCalls by remember { mutableStateOf<List<CallHistoryEntity>>(emptyList()) }
                 var savedProfile by remember { mutableStateOf<LocalProfileEntity?>(null) }
+                var profileLoaded by remember { mutableStateOf(false) }
+                var verifiedGoogleEmail by remember { mutableStateOf<String?>(null) }
+                val isActivated = savedProfile?.isPhoneVerified == true && !savedProfile?.googleEmail.isNullOrBlank()
                 val scope = rememberCoroutineScope()
 
+                LaunchedEffect(Unit) {
+                    savedProfile = runCatching { LocalDb.getProfile() }.getOrNull()
+                    if (verifiedGoogleEmail == null) verifiedGoogleEmail = savedProfile?.googleEmail
+                    if (savedProfile?.isPhoneVerified != true || savedProfile?.googleEmail.isNullOrBlank()) {
+                        selectedTab = 2
+                    }
+                    profileLoaded = true
+                }
                 LaunchedEffect(selectedTab) {
                     recentCalls = LocalDb.getRecentScreenedCalls()
                     savedProfile = runCatching { LocalDb.getProfile() }.getOrNull()
+                    if (verifiedGoogleEmail == null) verifiedGoogleEmail = savedProfile?.googleEmail
                 }
 
+                onGoogleAccountPicked = { email ->
+                    verifiedGoogleEmail = email
+                    statusBanner = "Google Sign-In verified: $email. Now bind your SIM to activate all features."
+                }
                 onScanImagePicked = { uri ->
                     scope.launch {
                         val res = ScreenshotQrScamScanner.scanImage(applicationContext, uri)
@@ -173,6 +192,7 @@ class MainActivity : FragmentActivity() {
                     Box(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
                         when (selectedTab) {
                             0 -> ShieldAndSearchTab(
+                                isActivated = isActivated,
                                 hasTelephony = hasTelephony,
                                 recentCalls = recentCalls,
                                 statusBanner = statusBanner,
@@ -185,6 +205,7 @@ class MainActivity : FragmentActivity() {
                                 },
                                 onRequestContacts = { showContactsDisclosure = true },
                                 onRewardedDeepSync = {
+                                    if (!isActivated) { selectedTab = 2; statusBanner = "Please complete Google Login + Name + SIM Binding first."; return@ShieldAndSearchTab }
                                     PolicySafeAdsManager.showRewardedForDeepSync(this@MainActivity) {
                                         WorkManager.getInstance(this@MainActivity)
                                             .enqueue(OneTimeWorkRequestBuilder<NostrRelaySyncWorker>().build())
@@ -193,13 +214,28 @@ class MainActivity : FragmentActivity() {
                                 }
                             )
                             1 -> ScamScannerTab(
-                                onScanScreenshot = { imagePicker.launch("image/*") }
+                                isActivated = isActivated,
+                                onScanScreenshot = {
+                                    if (!isActivated) { selectedTab = 2; statusBanner = "Activate profile first in Profile tab."; return@ScamScannerTab }
+                                    imagePicker.launch("image/*")
+                                }
                             )
                             2 -> ProfileAndSimTab(
                                 sims = if (hasTelephony) SimBindingManager.getActiveSims(this@MainActivity) else emptyList(),
                                 savedProfile = savedProfile,
+                                googleEmail = verifiedGoogleEmail,
+                                onSignInWithGoogle = { googleSignInLauncher.launch(GoogleAccountHelper.createGoogleSignInIntent()) },
                                 statusBanner = statusBanner,
                                 onBindVerifiedSim = { rawPhone, name, company, shareName, sim ->
+                                    val gEmail = verifiedGoogleEmail
+                                    if (gEmail.isNullOrBlank()) {
+                                        statusBanner = "Please sign in with Google first."
+                                        return@ProfileAndSimTab
+                                    }
+                                    if (name.isBlank()) {
+                                        statusBanner = "Please enter your Name."
+                                        return@ProfileAndSimTab
+                                    }
                                     val verifiedE164 = SimOtpVerifier.verifyStrictCarrierSimMatch(sim, rawPhone)
                                     if (verifiedE164 == null) {
                                         statusBanner = "SIM number did not match. Grant Phone permission or use Tier 2 Peer Vouching below."
@@ -218,7 +254,7 @@ class MainActivity : FragmentActivity() {
                                                     displayName = name.ifBlank { "InfiGuard User" },
                                                     phoneE164 = verifiedE164,
                                                     company = company.ifBlank { null },
-                                                    jobTitle = null, email = null, avatarLocalUri = null,
+                                                    jobTitle = null, email = null, googleEmail = gEmail, avatarLocalUri = null,
                                                     boundSubId = sim?.subscriptionId, boundSlotIndex = sim?.slotIndex,
                                                     simFingerprint = fp, isPhoneVerified = true, verifiedAt = nowSec,
                                                     shareNamePublicly = shareName, updatedAt = nowSec
@@ -227,14 +263,14 @@ class MainActivity : FragmentActivity() {
                                                 savedProfile = entity
                                                 if (shareName) {
                                                     val claim = ProfileNameSync.createNameBroadcast(
-                                                        LocalUserProfile(entity.displayName, verifiedE164, company, shareNamePublicly = true),
+                                                        LocalUserProfile(entity.displayName, verifiedE164, verifiedEmail = gEmail, company = company, shareNamePublicly = true),
                                                         seq = nowSec, timestampSec = nowSec, pubKeyHex = pubHex, privateKey32Bytes = priv
                                                     )
                                                     if (claim != null) {
                                                         val p20 = FastPrefixGate().prefix20(verifiedE164)
                                                         val json = JSONObject().apply {
                                                             put("type", "name"); put("hash", claim.numberHash); put("p20", p20)
-                                                            put("name", claim.displayName); put("seq", claim.seq)
+                                                            put("name", claim.displayName); put("email", claim.verifiedEmail); put("seq", claim.seq)
                                                             put("ts", claim.timestampSec); put("pk", claim.pubKeyHex)
                                                             put("nonce", claim.powNonce); put("sig", claim.signatureHex)
                                                         }.toString()
@@ -242,7 +278,8 @@ class MainActivity : FragmentActivity() {
                                                     }
                                                 }
                                                 val trust = SimTenureTracker.computeTrustWeight(nowSec, nowSec)
-                                                statusBanner = "Biometric + SIM Verified! Tenure Trust: ${"%.2f".format(trust)}"
+                                                statusBanner = "All Features Activated! ($gEmail + SIM Bound, Trust ${"%.2f".format(trust)})"
+                                                selectedTab = 0
                                             }
                                         }
                                     )
@@ -261,6 +298,7 @@ class MainActivity : FragmentActivity() {
                                     scope.launch {
                                         LocalDb.clearLocalProfileAndInvalidateSim()
                                         savedProfile = null
+                                        verifiedGoogleEmail = null
                                         recentCalls = emptyList()
                                         statusBanner = "All local profile data & SIM binding erased."
                                     }
@@ -283,6 +321,7 @@ class MainActivity : FragmentActivity() {
 
 @Composable
 fun ShieldAndSearchTab(
+    isActivated: Boolean,
     hasTelephony: Boolean,
     recentCalls: List<CallHistoryEntity>,
     statusBanner: String?,
@@ -313,7 +352,7 @@ fun ShieldAndSearchTab(
                 .padding(18.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("InfiGuard Active", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = Color.White)
+                Text(if (isActivated) "InfiGuard Active" else "Activation Required (Go to Profile)", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = Color.White)
                 Text(
                     "Zero-Server • Encrypted • ${ContactAllowlistCache.sortedIndex.size} Contacts Cached",
                     style = MaterialTheme.typography.bodySmall,
@@ -423,7 +462,7 @@ fun ShieldAndSearchTab(
 }
 
 @Composable
-fun ScamScannerTab(onScanScreenshot: () -> Unit) {
+fun ScamScannerTab(isActivated: Boolean, onScanScreenshot: () -> Unit) {
     var urlInput by remember { mutableStateOf("") }
     var urlResult by remember { mutableStateOf<String?>(null) }
     val clipboard = LocalClipboardManager.current
@@ -432,6 +471,7 @@ fun ScamScannerTab(onScanScreenshot: () -> Unit) {
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (!isActivated) Text("Complete Google Login + Name + SIM Binding in Profile to unlock scanner.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         Text("Offline Scam & Phishing Shield", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
         Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -479,6 +519,8 @@ fun ScamScannerTab(onScanScreenshot: () -> Unit) {
 fun ProfileAndSimTab(
     sims: List<SimSlotOption>,
     savedProfile: LocalProfileEntity?,
+    googleEmail: String?,
+    onSignInWithGoogle: () -> Unit,
     statusBanner: String?,
     onBindVerifiedSim: (String, String, String, Boolean, SimSlotOption?) -> Unit,
     onRewardedBookSync: (Boolean) -> Unit,
@@ -490,109 +532,28 @@ fun ProfileAndSimTab(
     var shareName by remember { mutableStateOf(savedProfile?.shareNamePublicly ?: false) }
     var contributeContacts by remember { mutableStateOf(false) }
     var selectedSimIdx by remember { mutableIntStateOf(0) }
-    var friendVouchUri by remember { mutableStateOf("") }
-    var myVouchCode by remember { mutableStateOf<String?>(null) }
-    val vouchScope = rememberCoroutineScope()
     val ctxProfile = LocalContext.current
     val guardianId = remember { KeyManager.getPubKeyHex(ctxProfile).take(16).uppercase() }
-    var founderTapCount by remember { mutableIntStateOf(0) }
-    var showFounderDialog by remember { mutableStateOf(false) }
-    var founderPassInput by remember { mutableStateOf("") }
-    var founderMsg by remember { mutableStateOf<String?>(null) }
-
-    if (showFounderDialog) {
-        AlertDialog(
-            onDismissRequest = { showFounderDialog = false; founderPassInput = "" },
-            title = { Text("Genesis Verification") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Enter your private founder key to bootstrap initial verification.", style = MaterialTheme.typography.bodySmall)
-                    OutlinedTextField(
-                        value = founderPassInput,
-                        onValueChange = { founderPassInput = it },
-                        label = { Text("Private Key") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    if (founderMsg != null) {
-                        Text(founderMsg!!, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-            },
-            confirmButton = {
-                Button(onClick = {
-                    if (FounderBootstrap.verifyFounderPassphrase(founderPassInput) && phoneNumber.isNotBlank()) {
-                        vouchScope.launch {
-                            val norm = SimOtpVerifier.normalizeInput(phoneNumber)
-                            val nowSec = System.currentTimeMillis() / 1000L
-                            val pubHex = KeyManager.getPubKeyHex(ctxProfile)
-                            val priv = KeyManager.getPrivateKey(ctxProfile)
-                            val sim = sims.getOrNull(selectedSimIdx)
-                            val fp = sim?.let { SimBindingManager.computeSimFingerprint(it, norm, pubHex) }
-                            LocalDb.saveProfile(
-                                LocalProfileEntity(
-                                    displayName = displayName.ifBlank { "InfiGuard Founder" },
-                                    phoneE164 = norm, company = companyLocalOnly.ifBlank { null },
-                                    jobTitle = null, email = null, avatarLocalUri = null,
-                                    boundSubId = sim?.subscriptionId, boundSlotIndex = sim?.slotIndex,
-                                    simFingerprint = fp, isPhoneVerified = true, verifiedAt = nowSec,
-                                    shareNamePublicly = shareName, updatedAt = nowSec
-                                )
-                            )
-                            if (shareName) {
-                                val claim = ProfileNameSync.createNameBroadcast(
-                                    LocalUserProfile(displayName.ifBlank { "InfiGuard Founder" }, norm, companyLocalOnly, shareNamePublicly = true),
-                                    seq = nowSec, timestampSec = nowSec, pubKeyHex = pubHex, privateKey32Bytes = priv
-                                )
-                                if (claim != null) {
-                                    val p20 = FastPrefixGate().prefix20(norm)
-                                    val json = JSONObject().apply {
-                                        put("type", "name"); put("hash", claim.numberHash); put("p20", p20)
-                                        put("name", claim.displayName); put("seq", claim.seq)
-                                        put("ts", claim.timestampSec); put("pk", claim.pubKeyHex)
-                                        put("nonce", claim.powNonce); put("sig", claim.signatureHex)
-                                    }.toString()
-                                    LocalDb.enqueueOutboxJson(json, nowSec)
-                                }
-                            }
-                            founderMsg = "Genesis verified! You can now approve friends."
-                            showFounderDialog = false
-                            founderPassInput = ""
-                        }
-                    } else {
-                        founderMsg = if (phoneNumber.isBlank()) "Enter your phone number first." else "Invalid private key."
-                    }
-                }) { Text("Unlock") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showFounderDialog = false; founderPassInput = "" }) { Text("Cancel") }
-            }
-        )
-    }
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text(
-            "Local Profile & SIM Binding",
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.clickable {
-                founderTapCount++
-                if (founderTapCount >= 7) {
-                    founderTapCount = 0
-                    showFounderDialog = true
-                }
-            }
-        )
+        Text("Local Profile & Strict SIM Binding", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
         if (statusBanner != null) {
             Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1E3A5F)), shape = RoundedCornerShape(12.dp)) {
                 Text(statusBanner, modifier = Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall, color = Color(0xFFBAE6FD))
             }
         }
 
-        if (savedProfile?.isPhoneVerified == true) {
+        OutlinedButton(
+            onClick = onSignInWithGoogle,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(if (googleEmail != null) "Google Verified: $googleEmail" else "1. Sign in with Google")
+        }
+
+        if (savedProfile?.isPhoneVerified == true && !savedProfile.googleEmail.isNullOrBlank()) {
             Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF064E3B)), shape = RoundedCornerShape(12.dp)) {
                 Text(
                     "SIM Bound & Verified: ${savedProfile.phoneE164} (SIM ${(savedProfile.boundSlotIndex ?: 0) + 1})",
@@ -634,100 +595,7 @@ fun ProfileAndSimTab(
                 }
             },
             modifier = Modifier.fillMaxWidth()
-        ) { Text("Verify & Bind to Active SIM") }
-
-        // Contact Approval Verification: find verified contacts & approve incoming requests
-        var verifiedContacts by remember { mutableStateOf<List<VerifiedContactItem>>(emptyList()) }
-        var pendingApprovals by remember { mutableStateOf<List<PendingApprovalEntity>>(emptyList()) }
-        val approvalScope = rememberCoroutineScope()
-
-        LaunchedEffect(Unit) {
-            verifiedContacts = ContactApprovalManager.findVerifiedContacts(ctxProfile)
-            pendingApprovals = LocalDb.getPendingApprovals()
-        }
-
-        Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Verified Contacts Approval (₹0)", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                if (pendingApprovals.isNotEmpty()) {
-                    Text("Incoming Approval Requests:", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
-                    pendingApprovals.forEach { req ->
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text(req.fromName, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                            Button(onClick = {
-                                approvalScope.launch {
-                                    ContactApprovalManager.approvePendingRequest(ctxProfile, req)
-                                    pendingApprovals = LocalDb.getPendingApprovals()
-                                }
-                            }) { Text("Approve") }
-                        }
-                    }
-                }
-                if (verifiedContacts.isEmpty()) {
-                    Text("No verified contacts synced yet. Tap Deep Sync first.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
-                } else {
-                    verifiedContacts.forEach { contact ->
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text(contact.displayName, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                            OutlinedButton(onClick = {
-                                approvalScope.launch {
-                                    if (phoneNumber.isNotBlank()) {
-                                        val norm = SimOtpVerifier.normalizeInput(phoneNumber)
-                                        LocalDb.saveProfile(
-                                            LocalProfileEntity(
-                                                displayName = displayName.ifBlank { "InfiGuard User" },
-                                                phoneE164 = norm, company = companyLocalOnly.ifBlank { null },
-                                                jobTitle = null, email = null, avatarLocalUri = null,
-                                                boundSubId = sims.getOrNull(selectedSimIdx)?.subscriptionId,
-                                                boundSlotIndex = sims.getOrNull(selectedSimIdx)?.slotIndex,
-                                                simFingerprint = null, isPhoneVerified = false, verifiedAt = null,
-                                                shareNamePublicly = shareName, updatedAt = System.currentTimeMillis() / 1000L
-                                            )
-                                        )
-                                        ContactApprovalManager.sendApprovalRequest(ctxProfile, norm, displayName, contact)
-                                    }
-                                }
-                            }) { Text("Request") }
-                        }
-                    }
-                }
-            }
-        }
-
-        Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Tier 2: Peer Vouching (₹0 Fallback)", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.secondary)
-                if (myVouchCode != null) {
-                    Text(myVouchCode!!, style = MaterialTheme.typography.bodySmall, color = Color(0xFFBAE6FD))
-                }
-                OutlinedButton(
-                    onClick = {
-                        vouchScope.launch {
-                            if (phoneNumber.isNotBlank()) {
-                                myVouchCode = PeerVouchManager.buildMyVouchShareCode(ctxProfile, SimOtpVerifier.normalizeInput(phoneNumber))
-                            }
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("Generate My Peer Vouch Code") }
-                OutlinedTextField(
-                    value = friendVouchUri,
-                    onValueChange = { friendVouchUri = it },
-                    label = { Text("Paste friend's infiguard://vouch?... code") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Button(
-                    onClick = {
-                        vouchScope.launch {
-                            PeerVouchManager.vouchForPeerUri(ctxProfile, friendVouchUri.trim())
-                            friendVouchUri = ""
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("Sign & Vouch for Friend") }
-            }
-        }
+        ) { Text("2. Verify & Bind SIM to Activate All Features") }
 
         HorizontalDivider()
         Button(

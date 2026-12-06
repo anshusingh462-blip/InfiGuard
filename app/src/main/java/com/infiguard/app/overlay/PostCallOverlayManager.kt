@@ -55,6 +55,7 @@ object PostCallOverlayManager {
 
         view.findViewById<Button>(R.id.btnPostReportSpam).setOnClickListener {
             bgScope.launch {
+                if (!LocalDb.isMailAndSimVerified()) return@launch
                 val hash = NumberHasher.hashE164(model.e164) ?: return@launch
                 val p20 = FastPrefixGate().prefix20(model.e164)
                 val report = ReportCrypto.createReport(

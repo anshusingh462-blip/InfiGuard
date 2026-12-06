@@ -13,6 +13,7 @@ import java.security.MessageDigest
 data class LocalUserProfile(
     val displayName: String,
     val phoneE164: String,
+    val verifiedEmail: String = "",
     val company: String? = null,
     val jobTitle: String? = null,
     val email: String? = null,
@@ -23,6 +24,7 @@ data class LocalUserProfile(
 data class SignedCallerName(
     val numberHash: String,
     val displayName: String,
+    val verifiedEmail: String,
     val seq: Long,
     val timestampSec: Long,
     val pubKeyHex: String,
@@ -40,9 +42,12 @@ object ProfileNameSync {
             .trim()
             .take(MAX_NAME_LEN)
 
+    fun sanitizeEmail(raw: String): String =
+        raw.trim().lowercase().take(64)
+
     private fun canonicalPrefix(
-        numberHash: String, displayName: String, seq: Long, timestampSec: Long, pubKeyHex: String
-    ): ByteArray = "name|$numberHash|$displayName|$seq|$timestampSec|$pubKeyHex|".toByteArray(Charsets.UTF_8)
+        numberHash: String, displayName: String, verifiedEmail: String, seq: Long, timestampSec: Long, pubKeyHex: String
+    ): ByteArray = "name|$numberHash|$displayName|$verifiedEmail|$seq|$timestampSec|$pubKeyHex|".toByteArray(Charsets.UTF_8)
 
     suspend fun createNameBroadcast(
         profile: LocalUserProfile,
@@ -53,9 +58,10 @@ object ProfileNameSync {
     ): SignedCallerName? = withContext(Dispatchers.Default) {
         if (!profile.shareNamePublicly) return@withContext null
         val cleanName = sanitizeName(profile.displayName)
-        if (cleanName.isEmpty()) return@withContext null
+        val cleanEmail = sanitizeEmail(profile.verifiedEmail)
+        if (cleanName.isEmpty() || !cleanEmail.contains("@")) return@withContext null
         val numberHash = NumberHasher.hashE164(profile.phoneE164) ?: return@withContext null
-        val prefix = canonicalPrefix(numberHash, cleanName, seq, timestampSec, pubKeyHex)
+        val prefix = canonicalPrefix(numberHash, cleanName, cleanEmail, seq, timestampSec, pubKeyHex)
 
         val digest = MessageDigest.getInstance("SHA-256")
         val nonceBuf = ByteBuffer.allocate(8)
@@ -75,7 +81,7 @@ object ProfileNameSync {
         val canonical = prefix + nonceBuf.array()
         val sig = Ed25519Sign(privateKey32Bytes).sign(canonical)
         SignedCallerName(
-            numberHash, cleanName, seq, timestampSec, pubKeyHex, nonce,
+            numberHash, cleanName, cleanEmail, seq, timestampSec, pubKeyHex, nonce,
             sig.joinToString("") { "%02x".format(it) }
         )
     }
@@ -88,13 +94,14 @@ object ProfileNameSync {
     ): Boolean {
         if (incoming.timestampSec > nowSec + 300) return false
         if (sanitizeName(incoming.displayName) != incoming.displayName) return false
+        if (!incoming.verifiedEmail.contains("@")) return false
         if (existingOwnerPubKey != null) {
             if (incoming.pubKeyHex != existingOwnerPubKey) return false
             if (existingSeq != null && incoming.seq <= existingSeq) return false
         }
 
         val prefix = canonicalPrefix(
-            incoming.numberHash, incoming.displayName, incoming.seq, incoming.timestampSec, incoming.pubKeyHex
+            incoming.numberHash, incoming.displayName, incoming.verifiedEmail, incoming.seq, incoming.timestampSec, incoming.pubKeyHex
         )
         val canonical = prefix + ByteBuffer.allocate(8).putLong(incoming.powNonce).array()
         if (!ReportCrypto.hasLeadingZeroBits(MessageDigest.getInstance("SHA-256").digest(canonical), POW_BITS)) {
