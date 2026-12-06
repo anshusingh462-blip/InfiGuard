@@ -24,17 +24,23 @@ object ContactBookSyncHelper {
                 ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
                 arrayOf(
                     ContactsContract.CommonDataKinds.Phone.NORMALIZED_NUMBER,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER,
                     ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME_PRIMARY
                 ),
                 null, null, null
             )?.use { cursor ->
-                val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NORMALIZED_NUMBER)
+                val normIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NORMALIZED_NUMBER)
+                val rawIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
                 val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME_PRIMARY)
 
                 while (cursor.moveToNext() && count < 150) {
-                    val e164 = cursor.getString(numIdx) ?: continue
-                    val rawName = cursor.getString(nameIdx) ?: continue
-                    val cleanLabel = CommunityNameResolver.cleanContactLabel(rawName) ?: continue
+                    val norm = if (normIdx >= 0) cursor.getString(normIdx) else null
+                    val raw = if (rawIdx >= 0) cursor.getString(rawIdx) else null
+                    val e164 = norm?.takeIf { it.isNotBlank() }
+                        ?: raw?.let { NumberHasher.normalizeToE164(it) }
+                        ?: continue
+                    val rawName = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                    val cleanLabel = rawName?.let { CommunityNameResolver.cleanContactLabel(it) } ?: continue
 
                     val p20 = gate.prefix20(e164)
                     val hash = NumberHasher.hashE164(e164) ?: continue

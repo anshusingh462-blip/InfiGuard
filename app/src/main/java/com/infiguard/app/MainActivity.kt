@@ -36,6 +36,7 @@ import androidx.work.WorkManager
 import com.infiguard.app.ads.PolicySafeAdsManager
 import com.infiguard.app.ads.TestBannerAd
 import com.infiguard.app.crypto.KeyManager
+import com.infiguard.app.crypto.NumberHasher
 import com.infiguard.app.data.CallHistoryEntity
 import com.infiguard.app.data.LocalDb
 import com.infiguard.app.data.LocalProfileEntity
@@ -90,6 +91,7 @@ class MainActivity : FragmentActivity() {
             MaterialTheme(colorScheme = InfiDarkColors) {
                 var selectedTab by remember { mutableIntStateOf(0) }
                 var showContactsDisclosure by remember { mutableStateOf(false) }
+                var showContactSyncConfirm by remember { mutableStateOf(false) }
                 var scanResultText by remember { mutableStateOf<String?>(null) }
                 var statusBanner by remember { mutableStateOf<String?>(null) }
                 var recentCalls by remember { mutableStateOf<List<CallHistoryEntity>>(emptyList()) }
@@ -102,9 +104,13 @@ class MainActivity : FragmentActivity() {
 
                 onPermissionsUpdated = {
                     if (hasTelephony) activeSims = SimBindingManager.getActiveSims(this@MainActivity)
+                    scope.launch(Dispatchers.IO) { ContactAllowlistCache.refreshAsync(applicationContext) }
                 }
                 LaunchedEffect(Unit) {
                     if (hasTelephony) activeSims = SimBindingManager.getActiveSims(this@MainActivity)
+                    if (androidx.core.content.ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) {
+                        withContext(Dispatchers.IO) { ContactAllowlistCache.refreshAsync(applicationContext) }
+                    }
                     savedProfile = runCatching { LocalDb.getProfile() }.getOrNull()
                     if (verifiedGoogleEmail == null) verifiedGoogleEmail = savedProfile?.googleEmail
                     if (savedProfile?.isPhoneVerified != true && savedProfile?.googleEmail.isNullOrBlank()) {
@@ -152,6 +158,48 @@ class MainActivity : FragmentActivity() {
                         },
                         dismissButton = {
                             TextButton(onClick = { showContactsDisclosure = false }) { Text("Deny") }
+                        }
+                    )
+                }
+
+
+                if (showContactSyncConfirm) {
+                    AlertDialog(
+                        onDismissRequest = { showContactSyncConfirm = false },
+                        title = { Text("Confirm Contact Sync") },
+                        text = {
+                            Text(
+                                "InfiGuard will refresh your local contact cache and share only salted Argon2id number hashes " +
+                                "with sanitized labels to the decentralized Nostr directory. Raw phone numbers are never uploaded."
+                            )
+                        },
+                        confirmButton = {
+                            Button(onClick = {
+                                showContactSyncConfirm = false
+                                val hasContacts = androidx.core.content.ContextCompat.checkSelfPermission(
+                                    this@MainActivity, Manifest.permission.READ_CONTACTS
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (!hasContacts) {
+                                    showContactsDisclosure = true
+                                    statusBanner = "Please allow Contacts permission first, then tap Sync Contacts again."
+                                } else {
+                                    PolicySafeAdsManager.showRewardedForDeepSync(this@MainActivity) {
+                                        statusBanner = "Syncing contacts & directory over Nostr..."
+                                        scope.launch {
+                                            val (cached, queued, synced) = withContext(Dispatchers.IO) {
+                                                ContactAllowlistCache.refreshAsync(applicationContext)
+                                                val q = ContactBookSyncHelper.syncOptedInContactsToOutbox(applicationContext)
+                                                val s = NostrRelaySyncWorker.syncNow(applicationContext, forceFullSync = true)
+                                                Triple(ContactAllowlistCache.sortedIndex.size, q, s)
+                                            }
+                                            statusBanner = "Contacts synced: $cached cached, $queued queued, $synced relay records fetched."
+                                        }
+                                    }
+                                }
+                            }) { Text("Confirm & Sync") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showContactSyncConfirm = false }) { Text("Cancel") }
                         }
                     )
                 }
@@ -212,12 +260,26 @@ class MainActivity : FragmentActivity() {
                                     }
                                 },
                                 onRequestContacts = { showContactsDisclosure = true },
-                                onRewardedDeepSync = {
-                                    if (!isActivated) { selectedTab = 2; statusBanner = "Please complete Google Login + Name + SIM Binding first."; return@ShieldAndSearchTab }
+                                onRewardedDeepSync = { query, onResults, onDone ->
+                                    if (!isActivated) {
+                                        onDone()
+                                        selectedTab = 2
+                                        statusBanner = "Please complete Google Login + Name + SIM Binding first."
+                                        return@ShieldAndSearchTab
+                                    }
                                     PolicySafeAdsManager.showRewardedForDeepSync(this@MainActivity) {
-                                        WorkManager.getInstance(this@MainActivity)
-                                            .enqueue(OneTimeWorkRequestBuilder<NostrRelaySyncWorker>().build())
-                                        statusBanner = "Deep Sync started over decentralized relays."
+                                        statusBanner = "Searching all InfiGuard registrations on Nostr..."
+                                        scope.launch {
+                                            val synced = withContext(Dispatchers.IO) {
+                                                val targetHash = if (query.count { it.isDigit() } >= 7) {
+                                                    NumberHasher.normalizeToE164(query)?.let { NumberHasher.hashE164(it) }
+                                                } else null
+                                                NostrRelaySyncWorker.syncNow(applicationContext, forceFullSync = true, targetNumberHash = targetHash)
+                                            }
+                                            onResults(CallerSearchEngine.search(query))
+                                            onDone()
+                                            statusBanner = "Deep Search complete ($synced relay records checked)."
+                                        }
                                     }
                                 }
                             )
@@ -286,6 +348,7 @@ class MainActivity : FragmentActivity() {
                                                             )
                                                             if (claim != null) {
                                                                 val p20 = FastPrefixGate().prefix20(verifiedE164)
+                                                                LocalDb.upsertSyncedCallerNameNow(claim, p20)
                                                                 val json = JSONObject().apply {
                                                                     put("type", "name"); put("hash", claim.numberHash); put("p20", p20)
                                                                     put("name", claim.displayName); put("email", claim.verifiedEmail); put("seq", claim.seq)
@@ -298,6 +361,8 @@ class MainActivity : FragmentActivity() {
                                                         prof
                                                     }
                                                     savedProfile = entity
+                                                    WorkManager.getInstance(this@MainActivity)
+                                                        .enqueue(OneTimeWorkRequestBuilder<NostrRelaySyncWorker>().build())
                                                     val trust = SimTenureTracker.computeTrustWeight(nowSec, nowSec)
                                                     statusBanner = "All Features Activated! (${gEmail ?: "SIM"} Bound, Trust ${"%.2f".format(trust)})"
                                                     selectedTab = 0
@@ -308,14 +373,11 @@ class MainActivity : FragmentActivity() {
                                         }
                                     )
                                 },
-                                onRewardedBookSync = { optedIn ->
-                                    PolicySafeAdsManager.showRewardedForDeepSync(this@MainActivity) {
-                                        scope.launch {
-                                            val synced = if (optedIn) ContactBookSyncHelper.syncOptedInContactsToOutbox(applicationContext) else 0
-                                            WorkManager.getInstance(this@MainActivity)
-                                                .enqueue(OneTimeWorkRequestBuilder<NostrRelaySyncWorker>().build())
-                                            statusBanner = "Synced $synced opted-in contact tags + profile name via Nostr!"
-                                        }
+                                onRewardedBookSync = { _ ->
+                                    if (!isActivated) {
+                                        statusBanner = "Please activate InfiGuard first."
+                                    } else {
+                                        showContactSyncConfirm = true
                                     }
                                 },
                                 onDeleteMyData = {
@@ -363,14 +425,16 @@ fun ShieldAndSearchTab(
     onRequestUssdGuard: () -> Unit,
     onRequestOverlay: () -> Unit,
     onRequestContacts: () -> Unit,
-    onRewardedDeepSync: () -> Unit
+    onRewardedDeepSync: (String, (List<CallerSearchResult>) -> Unit, () -> Unit) -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<CallerSearchResult>>(emptyList()) }
+    var isSearching by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
     val prefs = remember { ctx.getSharedPreferences("infiguard_prefs", Context.MODE_PRIVATE) }
     var strictMode by remember { mutableStateOf(prefs.getBoolean("strict_mode", false)) }
+    val cachedContactsCount by ContactAllowlistCache.cachedCount.collectAsState()
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -388,7 +452,7 @@ fun ShieldAndSearchTab(
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(if (isActivated) "InfiGuard Active" else "Activation Required (Go to Profile)", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = Color.White)
                 Text(
-                    "Zero-Server • Encrypted • ${ContactAllowlistCache.sortedIndex.size} Contacts Cached",
+                    "Zero-Server • Encrypted • $cachedContactsCount Contacts Cached",
                     style = MaterialTheme.typography.bodySmall,
                     color = Color(0xFFE0F2FE)
                 )
@@ -412,21 +476,34 @@ fun ShieldAndSearchTab(
                     leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                     modifier = Modifier.fillMaxWidth()
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { scope.launch { searchResults = CallerSearchEngine.search(searchQuery) } },
-                        modifier = Modifier.weight(1f)
-                    ) { Text("Search") }
-                    OutlinedButton(
-                        onClick = onRewardedDeepSync,
-                        modifier = Modifier.weight(1f)
-                    ) { Text("Deep Search (Ad)") }
+                Button(
+                    onClick = {
+                        if (searchQuery.isNotBlank() && !isSearching) {
+                            isSearching = true
+                            onRewardedDeepSync(searchQuery, { results -> searchResults = results }, { isSearching = false })
+                        }
+                    },
+                    enabled = searchQuery.isNotBlank() && !isSearching,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (isSearching) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Searching All Registrations...")
+                    } else {
+                        Icon(Icons.Rounded.Search, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Deep Search")
+                    }
                 }
                 searchResults.forEach { item ->
-                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant), shape = RoundedCornerShape(12.dp)) {
-                        Column(modifier = Modifier.padding(10.dp)) {
-                            Text(item.matchedName, fontWeight = FontWeight.Bold)
+                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(item.matchedName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                             Text("${item.query} • ${item.statusLabel}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                            if (item.details.isNotBlank()) {
+                                Text(item.details, style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                            }
                         }
                     }
                 }
@@ -576,7 +653,7 @@ fun ProfileAndSimTab(
         }
     }
     var companyLocalOnly by remember { mutableStateOf(savedProfile?.company ?: "") }
-    var shareName by remember { mutableStateOf(savedProfile?.shareNamePublicly ?: false) }
+    var shareName by remember { mutableStateOf(savedProfile?.shareNamePublicly ?: true) }
     var contributeContacts by remember { mutableStateOf(false) }
     val ctxProfile = LocalContext.current
     val guardianId = remember(savedProfile) { KeyManager.getPubKeyHex(ctxProfile).take(16).uppercase() }
@@ -660,10 +737,10 @@ fun ProfileAndSimTab(
 
         HorizontalDivider()
         Button(
-            onClick = { onRewardedBookSync(contributeContacts) },
+            onClick = { onRewardedBookSync(true) },
             modifier = Modifier.fillMaxWidth(),
             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
-        ) { Text("Sync Log Book & Name (Watch Ad)") }
+        ) { Text("Sync Contacts & Directory (Confirm)") }
 
         Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
             Column(modifier = Modifier.padding(12.dp)) {

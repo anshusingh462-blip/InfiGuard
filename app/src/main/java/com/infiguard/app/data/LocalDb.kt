@@ -343,9 +343,21 @@ object LocalDb {
         }
     }
 
+    suspend fun upsertSyncedCallerNameNow(claim: SignedCallerName, prefix20: Int) {
+        dao().upsertSyncedName(
+            SyncedCallerNameEntity(claim.numberHash, claim.displayName, claim.verifiedEmail, claim.pubKeyHex, prefix20, claim.seq, claim.timestampSec)
+        )
+    }
+
     suspend fun insertCommunityTagLocal(entity: CommunityTagEntity) = dao().insertCommunityTag(entity)
     suspend fun enqueueOutboxJson(json: String, nowSec: Long) = dao().enqueueOutbox(SyncOutboxEntity(eventJson = json, createdAt = nowSec))
     suspend fun pruneExpiredReports(cutoffSec: Long) = dao().pruneReports(cutoffSec)
+
+    suspend fun getOutboxItems(): List<SyncOutboxEntity> = dao().getOutbox()
+
+    suspend fun deleteOutboxByIds(ids: List<Long>) {
+        if (ids.isNotEmpty()) dao().deleteOutbox(ids)
+    }
 
     suspend fun drainOutboxEvents(): List<String> {
         val items = dao().getOutbox()

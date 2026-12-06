@@ -59,7 +59,8 @@ object ProfileNameSync {
         if (!profile.shareNamePublicly) return@withContext null
         val cleanName = sanitizeName(profile.displayName)
         val cleanEmail = sanitizeEmail(profile.verifiedEmail)
-        if (cleanName.isEmpty() || !cleanEmail.contains("@")) return@withContext null
+        if (cleanName.isEmpty()) return@withContext null
+        if (cleanEmail.isNotEmpty() && !cleanEmail.contains("@")) return@withContext null
         val numberHash = NumberHasher.hashE164(profile.phoneE164) ?: return@withContext null
         val prefix = canonicalPrefix(numberHash, cleanName, cleanEmail, seq, timestampSec, pubKeyHex)
 
@@ -94,7 +95,7 @@ object ProfileNameSync {
     ): Boolean {
         if (incoming.timestampSec > nowSec + 300) return false
         if (sanitizeName(incoming.displayName) != incoming.displayName) return false
-        if (!incoming.verifiedEmail.contains("@")) return false
+        if (incoming.verifiedEmail.isNotEmpty() && !incoming.verifiedEmail.contains("@")) return false
         if (existingOwnerPubKey != null) {
             if (incoming.pubKeyHex != existingOwnerPubKey) return false
             if (existingSeq != null && incoming.seq <= existingSeq) return false
