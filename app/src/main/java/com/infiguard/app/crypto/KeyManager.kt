@@ -35,7 +35,7 @@ object KeyManager {
         val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         return try {
             kg.init(spec(true)); kg.generateKey()
-        } catch (_: StrongBoxUnavailableException) {
+        } catch (_: Exception) {
             kg.init(spec(false)); kg.generateKey()
         }
     }

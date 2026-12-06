@@ -39,7 +39,7 @@ object KeystoreDbKeyManager {
         return try {
             kg.init(buildSpec(true))
             kg.generateKey()
-        } catch (_: StrongBoxUnavailableException) {
+        } catch (_: Exception) {
             kg.init(buildSpec(false))
             kg.generateKey()
         }

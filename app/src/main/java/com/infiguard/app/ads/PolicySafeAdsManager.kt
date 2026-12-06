@@ -36,10 +36,10 @@ object PolicySafeAdsManager {
     }
 
     fun preloadInterstitial(context: Context) {
-        InterstitialAd.load(context, TEST_INTERSTITIAL_ID, nonPersonalizedRequest(), object : InterstitialAdLoadCallback() {
+        runCatching { InterstitialAd.load(context, TEST_INTERSTITIAL_ID, nonPersonalizedRequest(), object : InterstitialAdLoadCallback() {
             override fun onAdLoaded(ad: InterstitialAd) { interstitialAd = ad }
             override fun onAdFailedToLoad(err: LoadAdError) { interstitialAd = null }
-        })
+        }) }
     }
 
     // Policy-safe: only call after an explicit user action inside an Activity (cooldown >= 90s)
@@ -55,10 +55,10 @@ object PolicySafeAdsManager {
     }
 
     fun preloadRewarded(context: Context) {
-        RewardedAd.load(context, TEST_REWARDED_ID, nonPersonalizedRequest(), object : RewardedAdLoadCallback() {
+        runCatching { RewardedAd.load(context, TEST_REWARDED_ID, nonPersonalizedRequest(), object : RewardedAdLoadCallback() {
             override fun onAdLoaded(ad: RewardedAd) { rewardedAd = ad }
             override fun onAdFailedToLoad(err: LoadAdError) { rewardedAd = null }
-        })
+        }) }
     }
 
     fun showRewardedForDeepSync(activity: Activity, onRewardEarned: () -> Unit) {
