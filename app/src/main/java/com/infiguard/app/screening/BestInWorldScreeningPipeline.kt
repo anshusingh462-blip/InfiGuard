@@ -41,9 +41,11 @@ object BestInWorldScreeningPipeline {
         }
 
         val cnapName = callDetails.callerDisplayName?.takeIf { it.isNotBlank() }
+        val strictMode = context.getSharedPreferences("infiguard_prefs", Context.MODE_PRIVATE).getBoolean("strict_mode", false)
         val claimsBank = cnapName?.contains("bank", ignoreCase = true) == true
         if (claimsBank && !e164.startsWith("+911600")) {
-            return FastCallScreeningService.ScreenResult(CallVerdict.WARN, cnapName, "Warning: Not an official 1600 bank number")
+            val bankVerdict = if (strictMode) CallVerdict.AUTO_BLOCK else CallVerdict.WARN
+            return FastCallScreeningService.ScreenResult(bankVerdict, cnapName, "Warning: Not an official 1600 bank number")
         }
 
         if (!prefixGate.mightExist(e164)) {
@@ -54,7 +56,8 @@ object BestInWorldScreeningPipeline {
             ?: return FastCallScreeningService.ScreenResult(CallVerdict.ALLOW, cnapName, null)
 
         val nowSec = System.currentTimeMillis() / 1000L
-        val verdict = QuorumEvaluator.evaluate(false, LocalDb.getPeerVotes(numberHash), nowSec)
+        var verdict = QuorumEvaluator.evaluate(false, LocalDb.getPeerVotes(numberHash), nowSec)
+        if (strictMode && verdict == CallVerdict.WARN) verdict = CallVerdict.AUTO_BLOCK
         if (verdict == CallVerdict.AUTO_BLOCK) {
             LocalDb.queueGuardianAlertAsync(context, "Auto-blocked high-quorum scam", e164)
             return FastCallScreeningService.ScreenResult(CallVerdict.AUTO_BLOCK, null, "High spam quorum")

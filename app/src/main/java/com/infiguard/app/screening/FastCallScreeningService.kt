@@ -43,6 +43,14 @@ class FastCallScreeningService : CallScreeningService() {
             CallSessionTracker.lastNumberE164 = e164
             CallSessionTracker.lastResolvedName = result.displayName
             CallSessionTracker.lastVerdict = result.verdict
+            runCatching {
+                LocalDb.logScreenedCall(
+                    e164,
+                    result.displayName ?: "Unknown Caller",
+                    result.verdict.name,
+                    result.reason ?: "Screened"
+                )
+            }
 
             withContext(Dispatchers.Main) {
                 when (result.verdict) {

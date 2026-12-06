@@ -76,6 +76,16 @@ data class CommunityTagEntity(
     val updatedAt: Long
 )
 
+@Entity(tableName = "call_history_local")
+data class CallHistoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val phoneE164: String,
+    val displayName: String,
+    val verdict: String,
+    val reason: String,
+    val timestampSec: Long
+)
+
 @Entity(tableName = "sync_outbox")
 data class SyncOutboxEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -149,14 +159,23 @@ interface InfiGuardDao {
 
     @Query("DELETE FROM sync_outbox WHERE id IN (:ids)")
     suspend fun deleteOutbox(ids: List<Long>)
+
+    @Insert
+    suspend fun insertCallHistory(item: CallHistoryEntity)
+
+    @Query("SELECT * FROM call_history_local ORDER BY timestampSec DESC LIMIT 30")
+    suspend fun getRecentCalls(): List<CallHistoryEntity>
+
+    @Query("DELETE FROM call_history_local")
+    suspend fun clearCallHistory()
 }
 
 @Database(
     entities = [
         LocalProfileEntity::class, LocalBlockEntity::class, PeerReportEntity::class,
-        SyncedCallerNameEntity::class, CommunityTagEntity::class, SyncOutboxEntity::class
+        SyncedCallerNameEntity::class, CommunityTagEntity::class, SyncOutboxEntity::class, CallHistoryEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class InfiGuardDatabase : RoomDatabase() {
@@ -180,6 +199,7 @@ object LocalDb {
             val factory = KeystoreDbKeyManager.getSqlCipherFactory(context)
             db = Room.databaseBuilder(context.applicationContext, InfiGuardDatabase::class.java, "infiguard_vault.db")
                 .openHelperFactory(factory)
+                .fallbackToDestructiveMigration()
                 .addCallback(object : RoomDatabase.Callback() {
                     override fun onOpen(db: SupportSQLiteDatabase) {
                         db.execSQL("PRAGMA journal_mode=WAL;")
@@ -196,7 +216,14 @@ object LocalDb {
     suspend fun getProfile() = dao().getProfile()
     suspend fun saveProfile(profile: LocalProfileEntity) = dao().saveProfile(profile)
     suspend fun invalidateSimBinding() = dao().invalidateSimBinding()
-    suspend fun clearLocalProfileAndInvalidateSim() = dao().clearProfile()
+    suspend fun clearLocalProfileAndInvalidateSim() {
+        dao().clearProfile()
+        dao().clearCallHistory()
+    }
+    suspend fun logScreenedCall(e164: String, name: String, verdict: String, reason: String) {
+        dao().insertCallHistory(CallHistoryEntity(phoneE164 = e164, displayName = name, verdict = verdict, reason = reason, timestampSec = System.currentTimeMillis() / 1000L))
+    }
+    suspend fun getRecentScreenedCalls(): List<CallHistoryEntity> = runCatching { dao().getRecentCalls() }.getOrDefault(emptyList())
     suspend fun getPeerVotes(hash: String) = dao().getPeerVotes(hash)
     suspend fun getSyncedCallerName(hash: String) = dao().getSyncedName(hash)
     suspend fun getExistingNameMeta(hash: String) = dao().getNameMeta(hash)
