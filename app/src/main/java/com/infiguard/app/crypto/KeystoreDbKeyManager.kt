@@ -3,10 +3,7 @@ package com.infiguard.app.crypto
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
-import android.security.keystore.StrongBoxUnavailableException
 import android.util.Base64
-import net.zetetic.database.sqlcipher.SQLiteConnection
-import net.zetetic.database.sqlcipher.SQLiteDatabaseHook
 import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 import java.security.KeyStore
 import java.security.SecureRandom
@@ -21,9 +18,16 @@ object KeystoreDbKeyManager {
     private const val PREF_WRAPPED_KEY = "wrapped_key"
     private const val PREF_IV = "wrapped_iv"
 
-    private fun getOrCreateMasterKey(): SecretKey {
+    private fun getOrCreateMasterKey(forceRecreate: Boolean = false): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        if (forceRecreate) {
+            runCatching { if (ks.containsAlias(KEY_ALIAS)) ks.deleteEntry(KEY_ALIAS) }
+        } else {
+            val existing = runCatching {
+                (ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
+            }.getOrNull()
+            if (existing != null) return existing
+        }
 
         fun buildSpec(useStrongBox: Boolean) = KeyGenParameterSpec.Builder(
             KEY_ALIAS,
@@ -45,33 +49,63 @@ object KeystoreDbKeyManager {
         }
     }
 
+    @Synchronized
+    fun resetKey(context: Context) {
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .clear()
+                .commit()
+        }
+        runCatching {
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            if (ks.containsAlias(KEY_ALIAS)) ks.deleteEntry(KEY_ALIAS)
+        }
+    }
+
+    @Synchronized
     fun getSqlCipherFactory(context: Context): SupportOpenHelperFactory {
         System.loadLibrary("sqlcipher")
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val masterKey = getOrCreateMasterKey()
+        val appCtx = context.applicationContext
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        var masterKey = getOrCreateMasterKey()
 
         val existingPass = if (prefs.contains(PREF_WRAPPED_KEY)) {
             runCatching {
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                 val iv = Base64.decode(prefs.getString(PREF_IV, ""), Base64.NO_WRAP)
                 cipher.init(Cipher.DECRYPT_MODE, masterKey, GCMParameterSpec(128, iv))
-                cipher.doFinal(Base64.decode(prefs.getString(PREF_WRAPPED_KEY, ""), Base64.NO_WRAP))
+                val decoded = cipher.doFinal(Base64.decode(prefs.getString(PREF_WRAPPED_KEY, ""), Base64.NO_WRAP))
+                decoded.takeIf { it.size == 32 }
             }.getOrNull()
         } else null
 
         val rawPassphrase: ByteArray = existingPass ?: run {
+            if (prefs.contains(PREF_WRAPPED_KEY)) {
+                resetKey(appCtx)
+                masterKey = getOrCreateMasterKey(forceRecreate = true)
+            }
             val freshKey = ByteArray(32).also { SecureRandom().nextBytes(it) }
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, masterKey)
+            val (sealedBytes, ivBytes) = runCatching {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, masterKey)
+                cipher.doFinal(freshKey) to cipher.iv
+            }.getOrElse {
+                masterKey = getOrCreateMasterKey(forceRecreate = true)
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, masterKey)
+                cipher.doFinal(freshKey) to cipher.iv
+            }
             val saved = prefs.edit()
-                .putString(PREF_WRAPPED_KEY, Base64.encodeToString(cipher.doFinal(freshKey), Base64.NO_WRAP))
-                .putString(PREF_IV, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+                .putString(PREF_WRAPPED_KEY, Base64.encodeToString(sealedBytes, Base64.NO_WRAP))
+                .putString(PREF_IV, Base64.encodeToString(ivBytes, Base64.NO_WRAP))
                 .commit()
             check(saved) { "Failed to persist wrapped SQLCipher key" }
             freshKey
         }
 
-        // Note: SupportOpenHelperFactory reuses this array for pooled WAL connections; do not zero it in postKey
+        // SupportOpenHelperFactory reuses this array for pooled WAL connections; do not zero it in postKey
         return SupportOpenHelperFactory(rawPassphrase)
     }
 }

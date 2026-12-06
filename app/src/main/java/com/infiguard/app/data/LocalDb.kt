@@ -215,43 +215,72 @@ object LocalDb {
         private set
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    fun setAppContext(context: Context) {
+        appContextRef = context.applicationContext
+    }
+
+    private fun wipeVaultFiles(appCtx: Context) {
+        listOf(
+            "infiguard_vault.db",
+            "infiguard_vault.db-wal",
+            "infiguard_vault.db-shm",
+            "infiguard_vault.db-journal"
+        ).forEach { name ->
+            runCatching { appCtx.getDatabasePath(name).delete() }
+        }
+        KeystoreDbKeyManager.resetKey(appCtx)
+    }
+
     fun init(context: Context) {
         if (db != null) return
         synchronized(this) {
             if (db != null) return
-            appContextRef = context.applicationContext
+            val appCtx = context.applicationContext
+            appContextRef = appCtx
+            runCatching { appCtx.getDatabasePath("infiguard_vault.db").parentFile?.mkdirs() }
+
             fun openVault(): InfiGuardDatabase {
-                val factory = KeystoreDbKeyManager.getSqlCipherFactory(context)
-                return Room.databaseBuilder(context.applicationContext, InfiGuardDatabase::class.java, "infiguard_vault.db")
+                val factory = KeystoreDbKeyManager.getSqlCipherFactory(appCtx)
+                return Room.databaseBuilder(appCtx, InfiGuardDatabase::class.java, "infiguard_vault.db")
                     .openHelperFactory(factory)
+                    .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
                     .fallbackToDestructiveMigration()
                     .addCallback(object : RoomDatabase.Callback() {
                         override fun onOpen(db: SupportSQLiteDatabase) {
-                            db.execSQL("PRAGMA journal_mode=WAL;")
-                            db.execSQL("PRAGMA synchronous=NORMAL;")
-                            db.execSQL("PRAGMA temp_store=MEMORY;")
+                            // Use query() rather than execSQL() for PRAGMAs so sqlcipher-android never throws code 0
+                            runCatching { db.query("PRAGMA synchronous=NORMAL;").close() }
+                            runCatching { db.query("PRAGMA temp_store=MEMORY;").close() }
                         }
                     })
                     .build()
             }
 
+            fun verifyWritable(candidate: InfiGuardDatabase) {
+                val sqlDb = candidate.openHelper.writableDatabase
+                sqlDb.query("SELECT count(*) FROM sqlite_schema").use { it.moveToFirst() }
+            }
+
             var candidate = openVault()
             try {
-                candidate.openHelper.writableDatabase
+                verifyWritable(candidate)
             } catch (_: Throwable) {
                 runCatching { candidate.close() }
-                context.applicationContext.getDatabasePath("infiguard_vault.db").delete()
-                context.applicationContext.getDatabasePath("infiguard_vault.db-wal").delete()
-                context.applicationContext.getDatabasePath("infiguard_vault.db-shm").delete()
-                context.applicationContext.getSharedPreferences("secure_db_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+                wipeVaultFiles(appCtx)
                 candidate = openVault()
-                candidate.openHelper.writableDatabase
+                verifyWritable(candidate)
             }
             db = candidate
         }
     }
 
-    private fun dao(): InfiGuardDao = checkNotNull(db) { "LocalDb.init() not called" }.dao()
+    private fun dao(): InfiGuardDao {
+        val current = db ?: run {
+            val ctx = checkNotNull(appContextRef) { "LocalDb.init() not called" }
+            init(ctx)
+            checkNotNull(db) { "LocalDb.init() failed" }
+        }
+        return current.dao()
+    }
 
     suspend fun getProfile() = dao().getProfile()
     suspend fun saveProfile(profile: LocalProfileEntity) = dao().saveProfile(profile)

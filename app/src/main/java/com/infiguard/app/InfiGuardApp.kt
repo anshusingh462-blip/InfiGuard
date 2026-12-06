@@ -6,6 +6,7 @@ import androidx.work.*
 import com.google.android.gms.ads.MobileAds
 import com.google.android.gms.ads.RequestConfiguration
 import com.infiguard.app.crypto.KeyManager
+import com.infiguard.app.crypto.KeystoreDbKeyManager
 import com.infiguard.app.crypto.NumberHasher
 import com.infiguard.app.data.LocalDb
 import com.infiguard.app.fast.ContactAllowlistCache
@@ -24,6 +25,7 @@ class InfiGuardApp : Application() {
     override fun onCreate() {
         super.onCreate()
         enforceCleanInstallSlate()
+        LocalDb.setAppContext(applicationContext)
 
         val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
@@ -86,6 +88,8 @@ class InfiGuardApp : Application() {
                 getDatabasePath("infiguard_vault.db").delete()
                 getDatabasePath("infiguard_vault.db-wal").delete()
                 getDatabasePath("infiguard_vault.db-shm").delete()
+                getDatabasePath("infiguard_vault.db-journal").delete()
+                KeystoreDbKeyManager.resetKey(applicationContext)
                 listOf("secure_db_prefs", "ed25519_sealed_prefs", "infiguard_sync_prefs", "infiguard_prefs")
                     .forEach { getSharedPreferences(it, Context.MODE_PRIVATE).edit().clear().commit() }
                 KeyManager.wipeIdentityKey(applicationContext)
