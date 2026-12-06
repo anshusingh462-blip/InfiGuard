@@ -6,6 +6,7 @@ import androidx.work.WorkerParameters
 import com.infiguard.app.crypto.ReportCrypto
 import com.infiguard.app.crypto.SignedSpamReport
 import com.infiguard.app.data.LocalDb
+import com.infiguard.app.profile.PeerVouchManager
 import com.infiguard.app.profile.ProfileNameSync
 import com.infiguard.app.profile.SignedCallerName
 import kotlinx.coroutines.CompletableDeferred
@@ -78,6 +79,11 @@ class NostrRelaySyncWorker(appContext: Context, params: WorkerParameters) : Coro
                     content.getString("pk"), content.getLong("nonce"), content.getString("sig")
                 )
                 if (ReportCrypto.verifyReport(report, nowSec)) LocalDb.insertVerifiedSpamReport(report, content.optInt("p20"))
+            }
+            "vouch" -> {
+                if (PeerVouchManager.verifyVouchPayload(content, nowSec)) {
+                    // Valid peer attestation received over decentralized relay
+                }
             }
             "name" -> {
                 val nameClaim = SignedCallerName(

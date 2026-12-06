@@ -9,7 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.WindowManager
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -61,7 +61,7 @@ private val InfiDarkColors = darkColorScheme(
     error = Color(0xFFEF4444)
 )
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private val roleLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {}
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {}
     private var onScanImagePicked: ((Uri) -> Unit)? = null
@@ -82,7 +82,7 @@ class MainActivity : ComponentActivity() {
                 var selectedTab by remember { mutableIntStateOf(0) }
                 var showContactsDisclosure by remember { mutableStateOf(false) }
                 var scanResultText by remember { mutableStateOf<String?>(null) }
-                var pendingChallenge by remember { mutableStateOf<SimOtpVerifier.PendingOtpChallenge?>(null) }
+                
                 var statusBanner by remember { mutableStateOf<String?>(null) }
                 var recentCalls by remember { mutableStateOf<List<CallHistoryEntity>>(emptyList()) }
                 var savedProfile by remember { mutableStateOf<LocalProfileEntity?>(null) }
@@ -196,8 +196,7 @@ class MainActivity : ComponentActivity() {
                             2 -> ProfileAndSimTab(
                                 sims = if (hasTelephony) SimBindingManager.getActiveSims(this@MainActivity) else emptyList(),
                                 savedProfile = savedProfile,
-                                pendingOtp = pendingChallenge,
-                                statusBanner = statusBanner,
+                                    statusBanner = statusBanner,
                                 onStartSimOtp = { rawPhone, selectedSim ->
                                     val ch = SimOtpVerifier.createChallenge(
                                         rawPhone, KeyManager.getPubKeyHex(this@MainActivity), System.currentTimeMillis() / 1000L
@@ -495,17 +494,14 @@ fun ScamScannerTab(onScanScreenshot: () -> Unit) {
 fun ProfileAndSimTab(
     sims: List<SimSlotOption>,
     savedProfile: LocalProfileEntity?,
-    pendingOtp: SimOtpVerifier.PendingOtpChallenge?,
     statusBanner: String?,
-    onStartSimOtp: (String, SimSlotOption?) -> Unit,
-    onConfirmSimOtp: (String, String, String, Boolean, Boolean, SimSlotOption?) -> Unit,
+    onBindVerifiedSim: (String, String, String, Boolean, SimSlotOption?) -> Unit,
     onRewardedBookSync: (Boolean) -> Unit,
     onDeleteMyData: () -> Unit
 ) {
     var displayName by remember { mutableStateOf(savedProfile?.displayName ?: "") }
     var phoneNumber by remember { mutableStateOf(savedProfile?.phoneE164 ?: "") }
     var companyLocalOnly by remember { mutableStateOf(savedProfile?.company ?: "") }
-    var otpInput by remember { mutableStateOf(pendingOtp?.otpCode ?: "") }
     var shareName by remember { mutableStateOf(savedProfile?.shareNamePublicly ?: false) }
     var contributeContacts by remember { mutableStateOf(false) }
     var selectedSimIdx by remember { mutableIntStateOf(0) }
@@ -557,22 +553,13 @@ fun ProfileAndSimTab(
         }
 
         Button(
-            onClick = { if (phoneNumber.isNotBlank()) onStartSimOtp(phoneNumber, sims.getOrNull(selectedSimIdx)) },
-            modifier = Modifier.fillMaxWidth()
-        ) { Text("1. Verify SIM (Loopback / Auto-Match)") }
-
-        if (pendingOtp != null) {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant), shape = RoundedCornerShape(12.dp)) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("OTP Code: ${pendingOtp.otpCode}", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                    OutlinedTextField(value = otpInput, onValueChange = { otpInput = it }, label = { Text("Enter 6-digit OTP") }, modifier = Modifier.fillMaxWidth())
-                    Button(
-                        onClick = { onConfirmSimOtp(otpInput, displayName, companyLocalOnly, shareName, contributeContacts, sims.getOrNull(selectedSimIdx)) },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("2. Confirm OTP & Bind SIM") }
+            onClick = {
+                if (phoneNumber.isNotBlank()) {
+                    onBindVerifiedSim(phoneNumber, displayName, companyLocalOnly, shareName, sims.getOrNull(selectedSimIdx))
                 }
-            }
-        }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Verify & Bind to Active SIM") }
 
         HorizontalDivider()
         Button(
@@ -588,6 +575,57 @@ fun ProfileAndSimTab(
                 Text("Family Guardian Key ID", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                 Text(guardianId, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
                 Text("Share this ID with family to receive E2EE scam alerts.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+            }
+        }
+
+        // Tier 2: Peer QR / Ring-Once Vouching (₹0)
+        var friendVouchUri by remember { mutableStateOf("") }
+        var myVouchCode by remember { mutableStateOf<String?>(null) }
+        val vouchScope = rememberCoroutineScope()
+        Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Tier 2: Peer Vouching (₹0 Fallback)", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.secondary)
+                if (myVouchCode != null) {
+                    Text(myVouchCode!!, style = MaterialTheme.typography.bodySmall, color = Color(0xFFBAE6FD))
+                }
+                OutlinedButton(
+                    onClick = {
+                        vouchScope.launch {
+                            if (phoneNumber.isNotBlank()) {
+                                myVouchCode = PeerVouchManager.buildMyVouchShareCode(ctxProfile, SimOtpVerifier.normalizeInput(phoneNumber))
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Generate My Peer Vouch Code") }
+                OutlinedTextField(
+                    value = friendVouchUri,
+                    onValueChange = { friendVouchUri = it },
+                    label = { Text("Paste friend's infiguard://vouch?... code") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(
+                    onClick = {
+                        vouchScope.launch {
+                            PeerVouchManager.vouchForPeerUri(ctxProfile, friendVouchUri.trim())
+                            friendVouchUri = ""
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Sign & Vouch for Friend") }
+            }
+        }
+
+        // Tier 3: Paid DLT OTP Fallback (Disabled by default)
+        if (!DltOtpFallbackGateway.isEnabled()) {
+            Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                Text(
+                    "Tier 3: DLT SMS / WhatsApp OTP Fallback (Disabled — ₹0 Mode Active)",
+                    modifier = Modifier.padding(12.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFF94A3B8)
+                )
             }
         }
 
