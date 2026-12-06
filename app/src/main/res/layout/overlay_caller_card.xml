@@ -42,12 +42,16 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginEnd="8dp"
+            android:minWidth="0dp"
+            android:paddingHorizontal="10dp"
             android:text="Details" />
 
         <Button
             android:id="@+id/btnLocalBlock"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:minWidth="0dp"
+            android:paddingHorizontal="10dp"
             android:text="Block" />
 
         <Button
@@ -55,6 +59,8 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
+            android:minWidth="0dp"
+            android:paddingHorizontal="10dp"
             android:text="Dismiss" />
     </LinearLayout>
 </LinearLayout>

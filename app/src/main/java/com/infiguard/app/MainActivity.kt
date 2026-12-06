@@ -190,12 +190,16 @@ class MainActivity : FragmentActivity() {
                         confirmButton = {
                             Button(onClick = {
                                 showContactsDisclosure = false
-                                permLauncher.launch(arrayOf(
+                                val perms = mutableListOf(
                                     Manifest.permission.READ_CONTACTS,
                                     Manifest.permission.READ_CALL_LOG,
                                     Manifest.permission.READ_PHONE_STATE,
                                     Manifest.permission.READ_PHONE_NUMBERS
-                                ))
+                                )
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    perms += Manifest.permission.POST_NOTIFICATIONS
+                                }
+                                permLauncher.launch(perms.toTypedArray())
                             }) { Text("Allow") }
                         },
                         dismissButton = {
@@ -368,7 +372,10 @@ class MainActivity : FragmentActivity() {
                                 onRequestUssdGuard = { requestRole(RoleManager.ROLE_CALL_REDIRECTION) },
                                 onRequestOverlay = {
                                     if (!Settings.canDrawOverlays(this@MainActivity)) {
+                                        statusBanner = "If Android shows 'App was denied access', open Settings → Apps → InfiGuard → ⋮ (top-right) → Allow restricted settings, then enable Overlay."
                                         startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                                    } else {
+                                        statusBanner = "Overlay permission is already active!"
                                     }
                                 },
                                 onRequestContacts = { showContactsDisclosure = true },
@@ -702,13 +709,30 @@ fun ShieldAndSearchTab(
             Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Protection Permissions", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    val hasOverlay = Settings.canDrawOverlays(ctx)
+                    val hasContactsPerm = androidx.core.content.ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+                    val hasCallShield = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        runCatching { ctx.getSystemService(RoleManager::class.java).isRoleHeld(RoleManager.ROLE_CALL_SCREENING) }.getOrDefault(false)
+                    } else true
+                    val hasUssdRole = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        runCatching { ctx.getSystemService(RoleManager::class.java).isRoleHeld(RoleManager.ROLE_CALL_REDIRECTION) }.getOrDefault(false)
+                    } else true
+
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = onRequestCallScreening, modifier = Modifier.weight(1f)) { Text("Call Shield") }
-                        Button(onClick = onRequestOverlay, modifier = Modifier.weight(1f)) { Text("Overlay") }
+                        Button(onClick = onRequestCallScreening, modifier = Modifier.weight(1f)) {
+                            Text(if (hasCallShield) "✓ Call Shield" else "Call Shield")
+                        }
+                        Button(onClick = onRequestOverlay, modifier = Modifier.weight(1f)) {
+                            Text(if (hasOverlay) "✓ Overlay" else "Overlay")
+                        }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = onRequestUssdGuard, modifier = Modifier.weight(1f)) { Text("USSD Guard") }
-                        OutlinedButton(onClick = onRequestContacts, modifier = Modifier.weight(1f)) { Text("Contacts") }
+                        OutlinedButton(onClick = onRequestUssdGuard, modifier = Modifier.weight(1f)) {
+                            Text(if (hasUssdRole) "✓ USSD Guard" else "USSD Guard")
+                        }
+                        OutlinedButton(onClick = onRequestContacts, modifier = Modifier.weight(1f)) {
+                            Text(if (hasContactsPerm) "✓ Contacts" else "Contacts")
+                        }
                     }
                 }
             }

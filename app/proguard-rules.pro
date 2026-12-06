@@ -1,3 +1,6 @@
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-keep class com.infiguard.app.data.** { *; }
+-keep class com.infiguard.app.consensus.** { *; }
 -keep class net.zetetic.database.sqlcipher.** { *; }
 -keep class com.lambdapioneer.argon2kt.** { *; }
 -keep class com.google.crypto.tink.** { *; }

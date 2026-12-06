@@ -2,7 +2,12 @@ package com.infiguard.app.overlay
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.app.KeyguardManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
+import androidx.core.app.NotificationCompat
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Handler
@@ -29,7 +34,10 @@ object CallerOverlayManager {
             mainHandler.post { show(context.applicationContext, phoneE164, displayName, isWarning, subtitle) }
             return
         }
-        if (!Settings.canDrawOverlays(context)) return
+        if (!Settings.canDrawOverlays(context)) {
+            showHeadsUpFallbackNotification(context, phoneE164, displayName, isWarning, subtitle)
+            return
+        }
         dismiss(context)
 
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -88,11 +96,62 @@ object CallerOverlayManager {
             dismiss(context)
         }
 
-        wm.addView(view, params)
-        overlayView = view
+        runCatching { wm.addView(view, params); overlayView = view }
+            .onFailure { showHeadsUpFallbackNotification(context, phoneE164, displayName, isWarning, subtitle) }
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km?.isKeyguardLocked == true) {
+            showHeadsUpFallbackNotification(context, phoneE164, displayName, isWarning, subtitle)
+        }
+    }
+
+
+    private fun showHeadsUpFallbackNotification(
+        context: Context,
+        phoneE164: String,
+        displayName: String,
+        isWarning: Boolean,
+        subtitle: String
+    ) {
+        runCatching {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val channelId = "infiguard_caller_id"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel(channelId, "Caller ID Alerts", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "Shows caller details when overlay permission is restricted"
+                }
+                nm.createNotificationChannel(ch)
+            }
+            val detailIntent = Intent(context, CallDetailPopupActivity::class.java).apply {
+                putExtra("extra_e164", phoneE164)
+                putExtra("extra_name", displayName)
+                putExtra("extra_subtitle", subtitle)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val pi = PendingIntent.getActivity(
+                context,
+                phoneE164.hashCode(),
+                detailIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val title = if (isWarning) "⚠ $displayName ($phoneE164)" else "$displayName ($phoneE164)"
+            val notif = NotificationCompat.Builder(context, channelId)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(title)
+                .setContentText(subtitle)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build()
+            nm.notify(1042, notif)
+        }
     }
 
     fun dismiss(context: Context) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { dismiss(context.applicationContext) }
+            return
+        }
         val view = overlayView ?: return
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         runCatching { wm.removeViewImmediate(view) }
