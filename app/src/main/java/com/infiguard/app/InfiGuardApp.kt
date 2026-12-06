@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.work.*
 import com.google.android.gms.ads.MobileAds
 import com.google.android.gms.ads.RequestConfiguration
+import com.infiguard.app.crypto.NumberHasher
 import com.infiguard.app.data.LocalDb
 import com.infiguard.app.fast.ContactAllowlistCache
 import com.infiguard.app.sync.NostrRelaySyncWorker
@@ -15,6 +16,7 @@ class InfiGuardApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        NumberHasher.configureForDevice(applicationContext)
         appScope.launch {
             LocalDb.init(applicationContext)
             LocalDb.rebuildBlockIndex()
@@ -30,7 +32,11 @@ class InfiGuardApp : Application() {
 
         val syncRequest = PeriodicWorkRequestBuilder<NostrRelaySyncWorker>(6, TimeUnit.HOURS)
             .setConstraints(
-                Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).setRequiresBatteryNotLow(true).build()
+                Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .setRequiresBatteryNotLow(true)
+                    .setRequiresStorageNotLow(true)
+                    .build()
             )
             .build()
 

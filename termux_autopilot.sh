@@ -1,5 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
 set -euo pipefail
+[ -f ~/.bashrc ] && source ~/.bashrc || true
 
 # 1. Load saved GH_TOKEN or prompt once and save permanently to ~/.bashrc
 TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}"

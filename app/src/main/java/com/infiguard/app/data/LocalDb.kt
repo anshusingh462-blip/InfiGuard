@@ -159,6 +159,7 @@ abstract class InfiGuardDatabase : RoomDatabase() {
 
 object LocalDb {
     @Volatile private var db: InfiGuardDatabase? = null
+    private var appContextRef: Context? = null
     @Volatile var prefixGate: FastPrefixGate = FastPrefixGate()
         private set
     @Volatile var localBlockIndex: LongArray = LongArray(0)
@@ -169,6 +170,7 @@ object LocalDb {
         if (db != null) return
         synchronized(this) {
             if (db != null) return
+            appContextRef = context.applicationContext
             val factory = KeystoreDbKeyManager.getSqlCipherFactory(context)
             db = Room.databaseBuilder(context.applicationContext, InfiGuardDatabase::class.java, "infiguard_vault.db")
                 .openHelperFactory(factory)
@@ -243,6 +245,11 @@ object LocalDb {
         ioScope.launch { /* Enqueue E2EE guardian alert when paired */ }
     }
 
-    fun getLastSyncTimestamp(): Long = 0L
-    fun setLastSyncTimestamp(ts: Long) {}
+    fun getLastSyncTimestamp(): Long =
+        appContextRef?.getSharedPreferences("infiguard_sync_prefs", Context.MODE_PRIVATE)?.getLong("last_sync", 0L) ?: 0L
+
+    fun setLastSyncTimestamp(ts: Long) {
+        appContextRef?.getSharedPreferences("infiguard_sync_prefs", Context.MODE_PRIVATE)
+            ?.edit()?.putLong("last_sync", ts)?.apply()
+    }
 }
