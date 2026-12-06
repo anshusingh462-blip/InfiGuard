@@ -30,6 +30,8 @@ import com.infiguard.app.data.LocalDb
 import com.infiguard.app.data.LocalProfileEntity
 import com.infiguard.app.fast.FastPrefixGate
 import com.infiguard.app.profile.*
+import com.infiguard.app.screening.CallerSearchEngine
+import com.infiguard.app.screening.CallerSearchResult
 import com.infiguard.app.security.ScreenshotQrScamScanner
 import com.infiguard.app.sync.NostrRelaySyncWorker
 import kotlinx.coroutines.launch
@@ -216,6 +218,9 @@ fun InfiGuardAdaptiveScreen(
     var otpInput by remember { mutableStateOf("") }
     var shareName by remember { mutableStateOf(false) }
     var contributeContacts by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var searchResults by remember { mutableStateOf<List<CallerSearchResult>>(emptyList()) }
+    val searchScope = rememberCoroutineScope()
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -223,6 +228,27 @@ fun InfiGuardAdaptiveScreen(
         horizontalAlignment = if (isExpanded) Alignment.CenterHorizontally else Alignment.Start
     ) {
         Text("InfiGuard Decentralized Shield", style = MaterialTheme.typography.headlineSmall)
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            label = { Text("Search Phone Number or Name") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = {
+                searchScope.launch { searchResults = CallerSearchEngine.search(searchQuery) }
+            }) { Text("Search") }
+            OutlinedButton(onClick = onRewardedDeepSync) { Text("Deep Search (Ad)") }
+        }
+        searchResults.forEach { item ->
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(10.dp)) {
+                    Text(item.matchedName, style = MaterialTheme.typography.titleSmall)
+                    Text("${item.query} • ${item.statusLabel}", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
         if (statusBanner != null) {
             Text(statusBanner, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium)
         }

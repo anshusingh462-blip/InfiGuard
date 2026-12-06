@@ -105,6 +105,12 @@ interface InfiGuardDao {
     @Query("DELETE FROM peer_reports WHERE reportedAt < :cutoffSec")
     suspend fun pruneReports(cutoffSec: Long)
 
+    @Query("SELECT displayName FROM synced_caller_names WHERE LOWER(displayName) LIKE '%' || LOWER(:q) || '%' LIMIT 10")
+    suspend fun searchSyncedNames(q: String): List<String>
+
+    @Query("SELECT DISTINCT label FROM community_contact_tags WHERE LOWER(label) LIKE '%' || LOWER(:q) || '%' LIMIT 10")
+    suspend fun searchCommunityLabels(q: String): List<String>
+
     @Query("SELECT displayName FROM synced_caller_names WHERE numberHash = :hash LIMIT 1")
     suspend fun getSyncedName(hash: String): String?
 
@@ -195,6 +201,7 @@ object LocalDb {
     suspend fun getSyncedCallerName(hash: String) = dao().getSyncedName(hash)
     suspend fun getExistingNameMeta(hash: String) = dao().getNameMeta(hash)
     suspend fun getCommunityContactTags(hash: String) = dao().getCommunityTags(hash)
+    suspend fun searchNames(query: String): List<String> = (dao().searchSyncedNames(query) + dao().searchCommunityLabels(query)).distinct()
 
     fun addLocalBlockAsync(e164: String) {
         ioScope.launch {

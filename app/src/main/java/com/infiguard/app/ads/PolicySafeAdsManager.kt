@@ -21,10 +21,10 @@ import com.google.android.gms.ads.rewarded.RewardedAdLoadCallback
 
 object PolicySafeAdsManager {
     // Official Google AdMob Test Unit IDs (safe for testing, replace on release)
-    const val TEST_BANNER_ID = "ca-app-pub-3940256099942544/6300978111"
-    const val TEST_INTERSTITIAL_ID = "ca-app-pub-3940256099942544/1033173712"
-    const val TEST_REWARDED_ID = "ca-app-pub-3940256099942544/5224354917"
-    const val TEST_NATIVE_ID = "ca-app-pub-3940256099942544/2247696110"
+    const val TEST_BANNER_ID = "ca-app-pub-1106635575392907/5455359154"
+    const val TEST_INTERSTITIAL_ID = "ca-app-pub-1106635575392907/4425348510"
+    const val TEST_REWARDED_ID = "ca-app-pub-1106635575392907/8879598841"
+    const val TEST_NATIVE_ID = "ca-app-pub-1106635575392907/4940353835"
 
     private var interstitialAd: InterstitialAd? = null
     private var rewardedAd: RewardedAd? = null
