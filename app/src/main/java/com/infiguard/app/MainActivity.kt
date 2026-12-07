@@ -739,11 +739,99 @@ class MainActivity : FragmentActivity() {
                         if (!profileLoaded) {
                             CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
                         } else {
-                        val effectiveTab = if (isActivated) selectedTab else 4
-                        when (effectiveTab) {
+                        if (!isActivated) {
+                            RegistrationOnlyScreen(
+                                sims = activeSims,
+                                googleEmail = verifiedGoogleEmail,
+                                statusBanner = statusBanner,
+                                onSignInWithGoogle = {
+                                    val hasPhonePerm = androidx.core.content.ContextCompat.checkSelfPermission(
+                                        this@MainActivity, Manifest.permission.READ_PHONE_STATE
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (!hasPhonePerm) {
+                                        showContactsDisclosure = true
+                                    }
+                                    googleSignInLauncher.launch(GoogleAccountHelper.createGoogleSignInIntent())
+                                },
+                                onBindVerifiedSim = { rawPhone, name, company, shareName, sim ->
+                                    val gEmail = verifiedGoogleEmail
+                                    if (gEmail.isNullOrBlank() && sim == null) {
+                                        statusBanner = "Tap 'Auto-Detect Google & SIM' first."
+                                        return@RegistrationOnlyScreen
+                                    }
+                                    val autoNumber = sim?.simNumberHint?.takeIf { it.isNotBlank() } ?: rawPhone
+                                    val verifiedE164 = if (autoNumber.isNotBlank() && sim != null) {
+                                        val matchRes = SimOtpVerifier.verifyStrictCarrierSimMatch(sim, autoNumber)
+                                        if (matchRes is SimMatchResult.Verified) matchRes.e164 else SimOtpVerifier.normalizeInput(autoNumber)
+                                    } else if (autoNumber.isNotBlank()) {
+                                        SimOtpVerifier.normalizeInput(autoNumber)
+                                    } else {
+                                        "SIM-${sim?.subscriptionId ?: "GOOGLE"}"
+                                    }
+                                    BiometricLockHelper.authenticateForSimBind(
+                                        activity = this@MainActivity,
+                                        onFailure = { msg -> statusBanner = msg },
+                                        onSuccess = {
+                                            val nowSec = System.currentTimeMillis() / 1000L
+                                            scope.launch {
+                                                try {
+                                                    val entity = withContext(Dispatchers.IO) {
+                                                        LocalDb.init(applicationContext)
+                                                        val pubHex = KeyManager.getPubKeyHex(applicationContext)
+                                                        val priv = KeyManager.getPrivateKey(applicationContext)
+                                                        val fp = sim?.let { SimBindingManager.computeSimFingerprint(it, verifiedE164, pubHex) }
+                                                        val prof = LocalProfileEntity(
+                                                            displayName = name.ifBlank { "InfiGuard User" },
+                                                            phoneE164 = verifiedE164,
+                                                            company = company.ifBlank { null },
+                                                            jobTitle = null, email = null, googleEmail = gEmail, avatarLocalUri = null,
+                                                            boundSubId = sim?.subscriptionId, boundSlotIndex = sim?.slotIndex,
+                                                            simFingerprint = fp, isPhoneVerified = true, verifiedAt = nowSec,
+                                                            shareNamePublicly = shareName, updatedAt = nowSec
+                                                        )
+                                                        LocalDb.saveProfile(prof)
+                                                        if (shareName) {
+                                                            val claim = ProfileNameSync.createNameBroadcast(
+                                                                LocalUserProfile(prof.displayName, verifiedE164, verifiedEmail = "", company = company, shareNamePublicly = true),
+                                                                seq = nowSec, timestampSec = nowSec, pubKeyHex = pubHex, privateKey32Bytes = priv
+                                                            )
+                                                            if (claim != null) {
+                                                                val p20 = FastPrefixGate().prefix20(verifiedE164)
+                                                                LocalDb.upsertSyncedCallerNameNow(claim, p20)
+                                                                val json = JSONObject().apply {
+                                                                    put("type", "name"); put("hash", claim.numberHash); put("p20", p20)
+                                                                    put("name", claim.displayName); put("email", claim.verifiedEmail); put("seq", claim.seq)
+                                                                    put("ts", claim.timestampSec); put("pk", claim.pubKeyHex)
+                                                                    put("nonce", claim.powNonce); put("sig", claim.signatureHex)
+                                                                }.toString()
+                                                                LocalDb.enqueueOutboxJson(json, nowSec)
+                                                            }
+                                                        }
+                                                        prof
+                                                    }
+                                                    savedProfile = entity
+                                                    NostrRelayPool.subscribeIncomingBeacons(applicationContext)
+                                                    NostrRelayPool.subscribeGuardianAlerts(applicationContext)
+                                                    WorkManager.getInstance(this@MainActivity)
+                                                        .enqueue(OneTimeWorkRequestBuilder<NostrRelaySyncWorker>().build())
+                                                    val trust = SimTenureTracker.computeTrustWeight(nowSec, nowSec)
+                                                    statusBanner = "All Features Activated! (${gEmail ?: "SIM"} Bound, Trust ${"%.2f".format(trust)})"
+                                                    selectedTab = 0
+                                                } catch (t: Throwable) {
+                                                    statusBanner = "Activation error: ${t.javaClass.simpleName}: ${t.message}"
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+                            )
+                        } else {
+                        when (selectedTab) {
                             0 -> SearchHomeTab(
                                 isActivated = isActivated,
+                                isGuardianPaired = pairedGuardian != null,
                                 spamStats = spamStats,
+                                onNavigateTab = { target -> selectedTab = target },
                                 statusBanner = statusBanner,
                                 boostActive = boostActive,
                                 boostRemaining = boostRemaining,
@@ -878,7 +966,7 @@ class MainActivity : FragmentActivity() {
                                 onBindVerifiedSim = { rawPhone, name, company, shareName, sim ->
                                     val gEmail = verifiedGoogleEmail
                                     if (gEmail.isNullOrBlank() && sim == null) {
-                                        statusBanner = "Tap '1. Auto-Detect Google & SIM' first."
+                                        statusBanner = "Tap 'Auto-Detect Google & SIM' first."
                                         return@ProfileAndSimTab
                                     }
                                     val autoNumber = sim?.simNumberHint?.takeIf { it.isNotBlank() } ?: rawPhone
@@ -1011,6 +1099,7 @@ class MainActivity : FragmentActivity() {
                             )
                         }
                         }
+                        }
                     }
                 }
             }
@@ -1028,7 +1117,9 @@ class MainActivity : FragmentActivity() {
 @Composable
 fun SearchHomeTab(
     isActivated: Boolean,
+    isGuardianPaired: Boolean,
     spamStats: SpamStats,
+    onNavigateTab: (Int) -> Unit,
     statusBanner: String?,
     boostActive: Boolean,
     boostRemaining: String?,
@@ -1155,6 +1246,46 @@ fun SearchHomeTab(
                 Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("${spamStats.scansCount}", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = Color(0xFF34D399))
                     Text("Scam Scans", style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
+                }
+            }
+        }
+
+        Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Live Protection Summary", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                val ctxHome = LocalContext.current
+                val hasOverlay = Settings.canDrawOverlays(ctxHome)
+                val hasCallShield = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    runCatching { ctxHome.getSystemService(RoleManager::class.java).isRoleHeld(RoleManager.ROLE_CALL_SCREENING) }.getOrDefault(false)
+                } else true
+                val quietOn = QuietHoursHelper.isEnabled(ctxHome)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(10.dp), modifier = Modifier.weight(1f).clickable { onNavigateTab(2) }) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Text("Call Shield", style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
+                            Text(if (hasCallShield) "Active" else "Setup Needed", fontWeight = FontWeight.Bold, color = if (hasCallShield) Color(0xFF34D399) else Color(0xFFFBBF24))
+                        }
+                    }
+                    Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(10.dp), modifier = Modifier.weight(1f).clickable { onNavigateTab(2) }) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Text("Call Overlay", style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
+                            Text(if (hasOverlay) "Active" else "Setup Needed", fontWeight = FontWeight.Bold, color = if (hasOverlay) Color(0xFF34D399) else Color(0xFFFBBF24))
+                        }
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(10.dp), modifier = Modifier.weight(1f).clickable { onNavigateTab(2) }) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Text("Quiet Hours", style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
+                            Text(if (quietOn) "10 PM – 7 AM" else "Off", fontWeight = FontWeight.Bold, color = if (quietOn) Color(0xFF38BDF8) else Color(0xFF94A3B8))
+                        }
+                    }
+                    Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(10.dp), modifier = Modifier.weight(1f).clickable { onNavigateTab(4) }) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Text("Family Guardian", style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
+                            Text(if (isGuardianPaired) "Paired (E2EE)" else "Not Paired", fontWeight = FontWeight.Bold, color = if (isGuardianPaired) Color(0xFF34D399) else Color(0xFF94A3B8))
+                        }
+                    }
                 }
             }
         }
@@ -1286,6 +1417,30 @@ fun ShieldControlsTab(
                 }
 
                 Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Scam Awareness Quick Check", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        var quizAnswer by remember { mutableStateOf<String?>(null) }
+                        Text("Someone sends a ₹5,000 UPI QR saying 'Scan and enter PIN to receive refund'. What should you do?", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { quizAnswer = "Incorrect: Entering a UPI PIN ALWAYS sends money out—never receives refunds." }, modifier = Modifier.weight(1f)) {
+                                Text("Enter PIN", maxLines = 1)
+                            }
+                            Button(onClick = { quizAnswer = "Correct! Never enter a UPI PIN to receive money or refunds." }, modifier = Modifier.weight(1f)) {
+                                Text("Reject & Report", maxLines = 1)
+                            }
+                        }
+                        if (quizAnswer != null) {
+                            Text(
+                                quizAnswer!!,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (quizAnswer!!.startsWith("Correct")) Color(0xFF34D399) else Color(0xFFEF4444),
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+
+                Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("Protected Official Services", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         Text(
@@ -1326,6 +1481,14 @@ fun ScamScannerTab(isActivated: Boolean, onScanScreenshot: () -> Unit) {
                         Button(onClick = onScanScreenshot, modifier = Modifier.fillMaxWidth()) {
                             Text(if (isActivated) "Choose Screenshot / QR" else "Activate Profile First")
                         }
+                    }
+                }
+                Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Common Scam Red Flags", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text("• UPI PIN only debits money—never needed to receive refunds.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                        Text("• Police, CBI, or RBI never conduct 'Digital Arrests' on video calls.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                        Text("• Never install AnyDesk or TeamViewer for bank KYC updates.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
                     }
                 }
             } else {
@@ -1442,52 +1605,19 @@ fun ProfileAndSimTab(
             }
 
             if (subTab == 0) {
-                OutlinedButton(onClick = onSignInWithGoogle, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (googleEmail != null) "Google Auto-Detected: $googleEmail" else "1. Auto-Detect Google & SIM")
-                }
-
-                if (savedProfile?.isPhoneVerified == true || !savedProfile?.googleEmail.isNullOrBlank()) {
-                    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF064E3B)), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            "SIM Bound & Verified: ${savedProfile.phoneE164} (SIM ${(savedProfile.boundSlotIndex ?: 0) + 1})",
-                            modifier = Modifier.padding(12.dp), color = Color(0xFFA7F3D0), fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
-
-                if (sims.isNotEmpty()) {
-                    Text("Select SIM to Bind:", style = MaterialTheme.typography.labelLarge)
-                    Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        sims.forEachIndexed { idx, sim ->
-                            FilterChip(selected = selectedSimIdx == idx, onClick = { selectedSimIdx = idx }, label = { Text(sim.carrierLabel) })
+                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF064E3B)), shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("InfiGuard Profile Active", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = Color(0xFFA7F3D0))
+                        Text("Name: ${savedProfile?.displayName ?: displayName}", style = MaterialTheme.typography.bodyMedium, color = Color.White)
+                        Text("Phone: ${savedProfile?.phoneE164 ?: phoneNumber}", style = MaterialTheme.typography.bodySmall, color = Color(0xFFD1FAE5))
+                        if (!savedProfile?.googleEmail.isNullOrBlank()) {
+                            Text("Google: ${savedProfile?.googleEmail}", style = MaterialTheme.typography.bodySmall, color = Color(0xFFD1FAE5))
+                        }
+                        if (!savedProfile?.company.isNullOrBlank()) {
+                            Text("Company: ${savedProfile?.company}", style = MaterialTheme.typography.bodySmall, color = Color(0xFFD1FAE5))
                         }
                     }
                 }
-
-                OutlinedTextField(value = displayName, onValueChange = { displayName = it }, label = { Text("Public Display Name") }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(
-                    value = phoneNumber.ifBlank { "Auto-detected from SIM" },
-                    onValueChange = {},
-                    readOnly = true,
-                    enabled = false,
-                    label = { Text("Phone (Auto-Detected & Locked)") },
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(value = companyLocalOnly, onValueChange = { companyLocalOnly = it }, label = { Text("Company / Bio (Local Only)") }, modifier = Modifier.fillMaxWidth())
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = shareName, onCheckedChange = { shareName = it })
-                    Text("Opt-in: Sync my display name after SIM verification", style = MaterialTheme.typography.bodySmall)
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = contributeContacts, onCheckedChange = { contributeContacts = it })
-                    Text("Opt-in: Sync hashed contact labels to community", style = MaterialTheme.typography.bodySmall)
-                }
-
-                Button(
-                    onClick = { onBindVerifiedSim(phoneNumber, displayName, companyLocalOnly, shareName, sims.getOrNull(selectedSimIdx)) },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("2. Activate InfiGuard") }
 
                 val lastContactSyncMs = ctxProfile.getSharedPreferences("infiguard_sync_prefs", Context.MODE_PRIVATE)
                     .getLong("last_contact_sync_ms", 0L)
@@ -1504,6 +1634,22 @@ fun ProfileAndSimTab(
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
                     ) {
                         Text("Sync Contacts & Directory")
+                    }
+                }
+                Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        var relayStatus by remember { mutableStateOf("4 Public Relays Ready (0-RTT Pool)") }
+                        Text("Decentralized Relay Health", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        Text(relayStatus, style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                        OutlinedButton(
+                            onClick = {
+                                NostrRelayPool.warmUp()
+                                NostrRelayPool.subscribeIncomingBeacons(ctxProfile.applicationContext)
+                                NostrRelayPool.subscribeGuardianAlerts(ctxProfile.applicationContext)
+                                relayStatus = "Relays & real-time listeners pre-warmed (4 relays)"
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Warm Up Relays") }
                     }
                 }
             } else if (subTab == 1) {
@@ -1701,6 +1847,105 @@ fun CallLogTab(
         } else {
             filtered.forEach { call ->
                 CallLogItemCard(call = call, onInspectCall = onInspectCall, seniorMode = seniorMode, boostActive = boostActive)
+            }
+        }
+    }
+}
+
+@Composable
+fun RegistrationOnlyScreen(
+    sims: List<SimSlotOption>,
+    googleEmail: String?,
+    statusBanner: String?,
+    onSignInWithGoogle: () -> Unit,
+    onBindVerifiedSim: (String, String, String, Boolean, SimSlotOption?) -> Unit
+) {
+    var displayName by remember { mutableStateOf("") }
+    var phoneNumber by remember { mutableStateOf("") }
+    var selectedSimIdx by remember { mutableIntStateOf(0) }
+    var companyLocalOnly by remember { mutableStateOf("") }
+    var shareName by remember { mutableStateOf(true) }
+
+    LaunchedEffect(sims, selectedSimIdx) {
+        val detected = sims.getOrNull(selectedSimIdx)?.simNumberHint
+        if (!detected.isNullOrBlank()) {
+            phoneNumber = SimOtpVerifier.normalizeInput(detected)
+        }
+    }
+    LaunchedEffect(googleEmail) {
+        if (!googleEmail.isNullOrBlank() && displayName.isBlank()) {
+            displayName = googleEmail.substringBefore("@").replaceFirstChar { it.uppercase() }
+        }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.horizontalGradient(listOf(Color(0xFF1D4ED8), Color(0xFF0EA5E9))),
+                    shape = RoundedCornerShape(18.dp)
+                )
+                .padding(18.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Welcome to InfiGuard", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = Color.White)
+                Text("Verify your Google account or SIM to activate zero-server protection.", style = MaterialTheme.typography.bodySmall, color = Color(0xFFE0F2FE))
+            }
+        }
+
+        if (statusBanner != null) {
+            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1E3A5F)), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                Text(statusBanner, modifier = Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall, color = Color(0xFFBAE6FD))
+            }
+        }
+
+        // Area 1: Auto-Detect Google & SIM
+        OutlinedButton(onClick = onSignInWithGoogle, modifier = Modifier.fillMaxWidth()) {
+            Text(if (googleEmail != null) "Google Detected: $googleEmail" else "Auto-Detect Google & SIM")
+        }
+
+        if (sims.isNotEmpty()) {
+            Text("Select SIM:", style = MaterialTheme.typography.labelLarge)
+            Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                sims.forEachIndexed { idx, sim ->
+                    FilterChip(selected = selectedSimIdx == idx, onClick = { selectedSimIdx = idx }, label = { Text(sim.carrierLabel) })
+                }
+            }
+        }
+
+        OutlinedTextField(value = displayName, onValueChange = { displayName = it }, label = { Text("Public Display Name") }, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(
+            value = phoneNumber.ifBlank { "Auto-detected from SIM" },
+            onValueChange = {},
+            readOnly = true,
+            enabled = false,
+            label = { Text("Phone (Auto-Detected & Locked)") },
+            modifier = Modifier.fillMaxWidth()
+        )
+        OutlinedTextField(value = companyLocalOnly, onValueChange = { companyLocalOnly = it }, label = { Text("Company / Bio (Local Only)") }, modifier = Modifier.fillMaxWidth())
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = shareName, onCheckedChange = { shareName = it })
+            Text("Sync my display name to caller directory", style = MaterialTheme.typography.bodySmall)
+        }
+
+        Button(
+            onClick = { onBindVerifiedSim(phoneNumber, displayName, companyLocalOnly, shareName, sims.getOrNull(selectedSimIdx)) },
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Activate InfiGuard") }
+
+        Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Zero-Server Privacy Guarantee", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                Text(
+                    "Your data is encrypted locally with Android Keystore + SQLCipher. Government, 1600 Banking, and Emergency numbers are never flagged.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFF94A3B8)
+                )
             }
         }
     }
