@@ -25,7 +25,30 @@ object NumberHasher {
     }
 
     fun normalizeToE164(rawNumber: String, countryIso: String = Locale.getDefault().country.ifEmpty { "IN" }): String? {
-        return PhoneNumberUtils.formatNumberToE164(rawNumber.trim(), countryIso)
+        val cleaned = rawNumber.trim().replace(Regex("[\\s\\-().]"), "")
+        if (cleaned.isEmpty()) return null
+
+        // Already has '+' prefix (e.g. +91... or international) -> do NOT double-add +91
+        if (cleaned.startsWith("+")) {
+            val digits = cleaned.drop(1).filter { it.isDigit() }
+            if (cleaned.startsWith("+91") && digits.length == 12) return "+$digits"
+            return PhoneNumberUtils.formatNumberToE164(cleaned, countryIso) ?: if (digits.length >= 7) "+$digits" else null
+        }
+
+        val digits = cleaned.filter { it.isDigit() }
+        // Indian 10-digit mobile (6/7/8/9...) -> auto-add +91
+        if (digits.length == 10 && digits[0] in '6'..'9') {
+            return "+91$digits"
+        }
+        // Indian 11-digit with leading 0 (09876543210) -> +919876543210
+        if (digits.length == 11 && digits[0] == '0' && digits[1] in '6'..'9') {
+            return "+91${digits.drop(1)}"
+        }
+        // Indian 12-digit starting with 91 without '+' (919876543210) -> +919876543210
+        if (digits.length == 12 && digits.startsWith("91") && digits[2] in '6'..'9') {
+            return "+$digits"
+        }
+        return PhoneNumberUtils.formatNumberToE164(cleaned, countryIso)
     }
 
     suspend fun hashE164(rawNumber: String, countryIso: String = "IN"): String? = withContext(Dispatchers.Default) {

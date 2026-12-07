@@ -53,9 +53,12 @@ import com.infiguard.app.data.LocalProfileEntity
 import com.infiguard.app.fast.ContactAllowlistCache
 import com.infiguard.app.fast.FastPrefixGate
 import com.infiguard.app.profile.*
+import com.infiguard.app.consensus.CallVerdict
+import com.infiguard.app.screening.CallSessionTracker
 import com.infiguard.app.screening.CallerSearchEngine
 import com.infiguard.app.screening.CallerSearchResult
 import com.infiguard.app.screening.QuietHoursHelper
+import com.infiguard.app.screening.TelecomCircleLookup
 import com.infiguard.app.security.FamilyGuardianMesh
 import com.infiguard.app.security.DigitalArrestGuard
 import com.infiguard.app.security.OfflinePhishingGuard
@@ -1730,7 +1733,7 @@ fun ProfileAndSimTab(
 }
 
 @Composable
-fun CallLogItemCard(call: CallHistoryEntity, onInspectCall: (String) -> Unit, seniorMode: Boolean = false, boostActive: Boolean = false) {
+fun CallLogItemCard(call: CallHistoryEntity, onInspectCall: (String) -> Unit, onDialNumber: (String) -> Unit = {}, seniorMode: Boolean = false, boostActive: Boolean = false) {
     val isUnknown = call.displayName.contains("Unknown", ignoreCase = true)
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
@@ -1777,9 +1780,14 @@ fun CallLogItemCard(call: CallHistoryEntity, onInspectCall: (String) -> Unit, se
                     color = MaterialTheme.colorScheme.primary
                 )
             }
-            if (call.verdict != "AUTO_BLOCK") {
-                IconButton(onClick = { LocalDb.addLocalBlockAsync(call.phoneE164) }) {
-                    Icon(Icons.Rounded.Block, contentDescription = "Block", tint = MaterialTheme.colorScheme.error)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { onDialNumber(call.phoneE164) }) {
+                    Icon(Icons.Rounded.Call, contentDescription = "Dial", tint = Color(0xFF10B981))
+                }
+                if (call.verdict != "AUTO_BLOCK") {
+                    IconButton(onClick = { LocalDb.addLocalBlockAsync(call.phoneE164) }) {
+                        Icon(Icons.Rounded.Block, contentDescription = "Block", tint = MaterialTheme.colorScheme.error)
+                    }
                 }
             }
         }
@@ -1799,6 +1807,8 @@ fun CallLogTab(
     val hasCallLogPerm = androidx.core.content.ContextCompat.checkSelfPermission(
         ctx, Manifest.permission.READ_CALL_LOG
     ) == PackageManager.PERMISSION_GRANTED
+    var subTab by remember { mutableIntStateOf(0) } // 0=Call Log, 1=Dialer
+    var dialInput by remember { mutableStateOf("") }
     var filterMode by remember { mutableIntStateOf(0) }
     val filtered = remember(recentCalls, filterMode) {
         when (filterMode) {
@@ -1807,47 +1817,249 @@ fun CallLogTab(
             else -> recentCalls
         }
     }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        TabRow(selectedTabIndex = subTab, containerColor = Color(0xFF0F172A)) {
+            Tab(selected = subTab == 0, onClick = { subTab = 0 }, text = { Text("Call Log") })
+            Tab(selected = subTab == 1, onClick = { subTab = 1 }, text = { Text("Dialer") })
+        }
+
+        if (subTab == 0) {
+            Column(
+                modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Call Log & Screened Calls",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedButton(
+                        onClick = onRefreshCalls,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Refresh", maxLines = 1)
+                    }
+                }
+                Text("Tap any unknown number to inspect caller details, or tap Dial to open in the InfiGuard Dialer.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = filterMode == 0, onClick = { filterMode = 0 }, label = { Text("All (${recentCalls.size})") })
+                    FilterChip(selected = filterMode == 1, onClick = { filterMode = 1 }, label = { Text("Unknown") })
+                    FilterChip(selected = filterMode == 2, onClick = { filterMode = 2 }, label = { Text("Spam") })
+                }
+                if (!hasCallLogPerm) {
+                    Button(onClick = onRequestCallLogPerm, modifier = Modifier.fillMaxWidth()) {
+                        Text("Allow Phone Call Log Access")
+                    }
+                }
+                if (filtered.isEmpty()) {
+                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                        Text("No matching calls logged yet. Allow Phone Call Log Access above or enable Call Shield on the Shield tab.", modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                    }
+                } else {
+                    filtered.forEach { call ->
+                        CallLogItemCard(
+                            call = call,
+                            onInspectCall = onInspectCall,
+                            onDialNumber = { num ->
+                                dialInput = num
+                                subTab = 1
+                            },
+                            seniorMode = seniorMode,
+                            boostActive = boostActive
+                        )
+                    }
+                }
+            }
+        } else {
+            InfiGuardDialerView(
+                dialInput = dialInput,
+                onDialInputChange = { dialInput = it },
+                onDeepInspect = onInspectCall,
+                seniorMode = seniorMode
+            )
+        }
+    }
+}
+
+@Composable
+fun InfiGuardDialerView(
+    dialInput: String,
+    onDialInputChange: (String) -> Unit,
+    onDeepInspect: (String) -> Unit,
+    seniorMode: Boolean
+) {
+    val ctx = LocalContext.current
+    var liveMatch by remember { mutableStateOf<CallerSearchResult?>(null) }
+
+    LaunchedEffect(dialInput) {
+        if (dialInput.count { it.isDigit() } >= 3) {
+            liveMatch = withContext(Dispatchers.IO) {
+                CallerSearchEngine.search(dialInput).firstOrNull()
+            }
+        } else {
+            liveMatch = null
+        }
+    }
+
+    val normalizedDial = remember(dialInput) {
+        NumberHasher.normalizeToE164(dialInput) ?: dialInput.trim()
+    }
+    val circleHint = remember(normalizedDial) {
+        if (normalizedDial.count { it.isDigit() } >= 3) TelecomCircleLookup.lookup(normalizedDial) else ""
+    }
+
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "Call Log & Screened Calls",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
+        Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(
+                        text = dialInput.ifBlank { "Enter number..." },
+                        style = if (seniorMode) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (dialInput.isBlank()) Color(0xFF64748B) else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (dialInput.isNotEmpty()) {
+                        IconButton(onClick = { onDialInputChange(dialInput.dropLast(1)) }) {
+                            Icon(Icons.Rounded.Backspace, contentDescription = "Backspace")
+                        }
+                    }
+                }
+                if (normalizedDial.isNotBlank() && normalizedDial != dialInput) {
+                    Text("Auto-Formatted: $normalizedDial", style = MaterialTheme.typography.labelSmall, color = Color(0xFF38BDF8))
+                }
+                if (liveMatch != null) {
+                    val isRisk = liveMatch!!.statusLabel.contains("Spam", ignoreCase = true) || liveMatch!!.statusLabel.contains("Blocked", ignoreCase = true)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "${liveMatch!!.matchedName} • ${liveMatch!!.statusLabel}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isRisk) Color(0xFFEF4444) else Color(0xFF34D399),
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (liveMatch!!.matchedName == "Unknown Number" && normalizedDial.count { it.isDigit() } >= 10) {
+                            TextButton(onClick = { onDeepInspect(normalizedDial) }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                                Text("Deep Check", maxLines = 1)
+                            }
+                        }
+                    }
+                } else if (circleHint.isNotBlank()) {
+                    Text(circleHint, style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                }
+            }
+        }
+
+        // Quick Emergency & Helpline Speed-Dial Chips
+        Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("112" to "112 SOS", "1930" to "1930 Cyber", "139" to "139 Rail", "1947" to "1947 UIDAI").forEach { (num, label) ->
+                AssistChip(onClick = { onDialInputChange(num) }, label = { Text(label) })
+            }
+        }
+
+        // Full 4x3 Keypad
+        val rows = listOf(
+            listOf("1", "2", "3"),
+            listOf("4", "5", "6"),
+            listOf("7", "8", "9"),
+            listOf("*", "0", "#")
+        )
+        rows.forEach { row ->
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                row.forEach { key ->
+                    FilledTonalButton(
+                        onClick = { onDialInputChange(dialInput + key) },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f).height(54.dp)
+                    ) {
+                        Text(key, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedButton(
-                onClick = onRefreshCalls,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                onClick = { if (!dialInput.startsWith("+")) onDialInputChange("+$dialInput") },
+                modifier = Modifier.weight(1f).height(50.dp)
+            ) { Text("+", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold) }
+
+            var pendingRiskyDial by remember { mutableStateOf<String?>(null) }
+            if (pendingRiskyDial != null) {
+                AlertDialog(
+                    onDismissRequest = { pendingRiskyDial = null },
+                    title = { Text("Spam / Scam Warning") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("${pendingRiskyDial!!} is flagged (${liveMatch?.statusLabel ?: "Spam Risk"}). Are you sure you want to call?")
+                            if (!PolicySafeAdsManager.isBoostActive(ctx)) PopupNativeAd()
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                val target = pendingRiskyDial!!
+                                pendingRiskyDial = null
+                                CallSessionTracker.lastNumberE164 = target
+                                CallSessionTracker.lastResolvedName = liveMatch?.matchedName
+                                CallSessionTracker.lastVerdict = CallVerdict.WARN
+                                ctx.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$target")))
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                        ) { Text("Call Anyway") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { pendingRiskyDial = null }) { Text("Cancel") }
+                    }
+                )
+            }
+
+            Button(
+                onClick = {
+                    val raw = dialInput.trim()
+                    val ussdForwarding = Regex("^(\\*\\*?21\\*|\\*401\\*|\\*\\*67\\*|\\*\\*61\\*|\\*\\*62\\*).+#?$")
+                    if (ussdForwarding.matches(raw)) {
+                        onDialInputChange("")
+                        return@Button
+                    }
+                    if (normalizedDial.isNotBlank()) {
+                        val isRisk = liveMatch?.statusLabel?.contains("Spam", ignoreCase = true) == true ||
+                            liveMatch?.statusLabel?.contains("Blocked", ignoreCase = true) == true
+                        if (isRisk) {
+                            pendingRiskyDial = normalizedDial
+                        } else {
+                            CallSessionTracker.lastNumberE164 = normalizedDial
+                            CallSessionTracker.lastResolvedName = liveMatch?.matchedName
+                            CallSessionTracker.lastVerdict = CallVerdict.ALLOW
+                            ctx.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$normalizedDial")))
+                        }
+                    }
+                },
+                enabled = dialInput.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981)),
+                modifier = Modifier.weight(2f).height(50.dp)
             ) {
-                Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Refresh", maxLines = 1)
+                Icon(Icons.Rounded.Call, contentDescription = "Call")
+                Spacer(Modifier.width(8.dp))
+                Text("Call", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             }
-        }
-        Text("Tap any unknown number to watch a Rewarded Ad and search the decentralized directory.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(selected = filterMode == 0, onClick = { filterMode = 0 }, label = { Text("All (${recentCalls.size})") })
-            FilterChip(selected = filterMode == 1, onClick = { filterMode = 1 }, label = { Text("Unknown") })
-            FilterChip(selected = filterMode == 2, onClick = { filterMode = 2 }, label = { Text("Spam") })
-        }
-        if (!hasCallLogPerm) {
-            Button(onClick = onRequestCallLogPerm, modifier = Modifier.fillMaxWidth()) {
-                Text("Allow Phone Call Log Access")
-            }
-        }
-        if (filtered.isEmpty()) {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
-                Text("No matching calls logged yet. Allow Phone Call Log Access above or enable Call Shield on the Shield tab.", modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
-            }
-        } else {
-            filtered.forEach { call ->
-                CallLogItemCard(call = call, onInspectCall = onInspectCall, seniorMode = seniorMode, boostActive = boostActive)
-            }
+
+            OutlinedButton(
+                onClick = { onDialInputChange("") },
+                modifier = Modifier.weight(1f).height(50.dp)
+            ) { Text("Clear", maxLines = 1) }
         }
     }
 }
