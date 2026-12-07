@@ -93,7 +93,7 @@ class CallDetailPopupActivity : ComponentActivity() {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     OutlinedButton(
                                         onClick = {
-                                            scope.launch(Dispatchers.IO) { LocalDb.saveCallNote(e164, noteInput) }
+                                            scope.launch(Dispatchers.IO) { LocalDb.saveCallNote(e164, noteInput); CallerSearchEngine.search(e164, bypassHotCache = true).firstOrNull()?.let { info = it } }
                                         },
                                         modifier = Modifier.weight(1f)
                                     ) { Text("Save Note") }
@@ -101,7 +101,7 @@ class CallDetailPopupActivity : ComponentActivity() {
                                         onClick = {
                                             val next = !isVip
                                             isVip = next
-                                            scope.launch(Dispatchers.IO) { LocalDb.setWhitelisted(e164, next) }
+                                            scope.launch(Dispatchers.IO) { LocalDb.setWhitelisted(e164, next); CallerSearchEngine.search(e164, bypassHotCache = true).firstOrNull()?.let { info = it } }
                                         },
                                         modifier = Modifier.weight(1f)
                                     ) { Text(if (isVip) "✓ VIP Allow" else "VIP Allow") }

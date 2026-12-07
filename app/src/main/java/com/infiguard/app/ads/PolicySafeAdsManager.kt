@@ -31,6 +31,7 @@ object PolicySafeAdsManager {
     private var rewardedAd: RewardedAd? = null
     private var lastInterstitialShownMs = 0L
     private const val PREF_BOOST_UNTIL_MS = "ad_free_boost_until_ms"
+    private const val PREF_BOOST_LAST_ACTIVATED_MS = "ad_free_boost_last_activated_ms"
 
     fun isBoostActive(context: Context): Boolean {
         val until = context.applicationContext
@@ -50,12 +51,23 @@ object PolicySafeAdsManager {
         return "${hours}h ${mins}m left"
     }
 
+    fun isBoostAvailable(context: Context): Boolean {
+        if (isBoostActive(context)) return true
+        val lastMs = context.applicationContext
+            .getSharedPreferences("infiguard_prefs", Context.MODE_PRIVATE)
+            .getLong(PREF_BOOST_LAST_ACTIVATED_MS, 0L)
+        if (lastMs <= 0L) return true
+        return (System.currentTimeMillis() - lastMs) >= 30L * 86_400_000L
+    }
+
     fun activate24HourBoost(context: Context) {
-        val until = System.currentTimeMillis() + 24L * 3_600_000L
+        val now = System.currentTimeMillis()
+        val until = now + 24L * 3_600_000L
         context.applicationContext
             .getSharedPreferences("infiguard_prefs", Context.MODE_PRIVATE)
             .edit()
             .putLong(PREF_BOOST_UNTIL_MS, until)
+            .putLong(PREF_BOOST_LAST_ACTIVATED_MS, now)
             .commit()
     }
 
