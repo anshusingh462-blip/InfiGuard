@@ -11,6 +11,7 @@ import com.infiguard.app.fast.DeliveryContextCache
 import com.infiguard.app.fast.FastNumberIndex
 import com.infiguard.app.fast.FastPrefixGate
 import com.infiguard.app.sync.IncomingBeaconCache
+import com.infiguard.app.security.DigitalArrestGuard
 import com.infiguard.app.sync.NostrRelaySyncWorker
 
 object BestInWorldScreeningPipeline {
@@ -31,6 +32,9 @@ object BestInWorldScreeningPipeline {
 
         val packed = FastNumberIndex.packE164ToLong(e164)
 
+        if (FastNumberIndex.contains(LocalDb.localWhitelistIndex, packed)) {
+            return FastCallScreeningService.ScreenResult(CallVerdict.ALLOW, "VIP Whitelisted Caller", TelecomCircleLookup.lookup(e164))
+        }
         if (FastNumberIndex.contains(contactsIndex, packed)) {
             return FastCallScreeningService.ScreenResult(CallVerdict.ALLOW, null, null)
         }
@@ -42,7 +46,11 @@ object BestInWorldScreeningPipeline {
         }
 
         val cnapName = callDetails.callerDisplayName?.takeIf { it.isNotBlank() }
-        val strictMode = context.getSharedPreferences("infiguard_prefs", Context.MODE_PRIVATE).getBoolean("strict_mode", false)
+        val prefs = context.getSharedPreferences("infiguard_prefs", Context.MODE_PRIVATE)
+        val baseStrict = prefs.getBoolean("strict_mode", false)
+        val sim2StrictOnly = prefs.getBoolean("strict_sim2_only", false)
+        val accountId = runCatching { callDetails.accountHandle?.id }.getOrNull() ?: ""
+        val strictMode = baseStrict || (sim2StrictOnly && (accountId.endsWith("1") || accountId.contains("sim2", ignoreCase = true)))
         val claimsBank = cnapName?.contains("bank", ignoreCase = true) == true
         if (claimsBank && !e164.startsWith("+911600")) {
             val bankVerdict = if (strictMode) CallVerdict.AUTO_BLOCK else CallVerdict.WARN
@@ -85,14 +93,19 @@ object BestInWorldScreeningPipeline {
         }
 
         val finalName = directBeaconName ?: ownerInfo?.displayName ?: communityName?.displayName ?: cnapName
+        val circle = TelecomCircleLookup.lookup(e164)
+        val arrestWarn = DigitalArrestGuard.buildSafetyWarningIfApplicable(context, e164, finalName == null || verdict == CallVerdict.WARN)
+        val quietSilence = QuietHoursHelper.isCurrentlyQuietHours(context) && finalName == null
         val reason = when {
-            verdict == CallVerdict.WARN -> "Suspected Spam (Peer Reports)"
-            directBeaconReason != null -> directBeaconReason
-            ownerInfo != null -> "Verified InfiGuard Profile"
-            communityName != null -> "Other User's Contacts (${communityName.confidenceVotes} match)"
-            cnapName != null -> "Network Verified (CNAP)"
-            else -> "Unknown Caller"
+            quietSilence -> "Quiet Hours Silenced • $circle"
+            arrestWarn != null -> arrestWarn
+            verdict == CallVerdict.WARN -> "Suspected Spam • $circle"
+            directBeaconReason != null -> "$directBeaconReason • $circle"
+            ownerInfo != null -> "Verified InfiGuard Profile • $circle"
+            communityName != null -> "Community (${communityName.confidenceVotes} match) • $circle"
+            cnapName != null -> "Network Verified (CNAP) • $circle"
+            else -> circle
         }
-        return FastCallScreeningService.ScreenResult(verdict, finalName, reason)
+        return FastCallScreeningService.ScreenResult(verdict, finalName, reason, silenceCall = quietSilence)
     }
 }

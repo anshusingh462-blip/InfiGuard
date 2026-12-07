@@ -20,6 +20,7 @@ import androidx.work.WorkManager
 import com.infiguard.app.fast.FastPrefixGate
 import com.infiguard.app.screening.CallerSearchEngine
 import com.infiguard.app.screening.ProtectedServicesRegistry
+import com.infiguard.app.security.TraiDndHelper
 import com.infiguard.app.sync.NostrRelaySyncWorker
 import kotlinx.coroutines.*
 import org.json.JSONObject
@@ -92,12 +93,31 @@ object PostCallOverlayManager {
             dismiss(context)
         }
 
-        view.findViewById<Button>(R.id.btnPostWhatsApp).setOnClickListener {
-            val digits = model.e164.removePrefix("+")
-            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$digits")).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            })
+        view.findViewById<Button>(R.id.btnPostDnd1909).setOnClickListener {
+            TraiDndHelper.open1909ComplaintDraft(context, model.e164)
             dismiss(context)
+        }
+        view.findViewById<Button>(R.id.btnPostWhatsApp).setOnClickListener {
+            bgScope.launch {
+                val res = runCatching { CallerSearchEngine.search(model.e164).firstOrNull() }.getOrNull()
+                val risky = res?.statusLabel?.contains("Spam", ignoreCase = true) == true ||
+                    res?.statusLabel?.contains("Blocked", ignoreCase = true) == true
+                withContext(Dispatchers.Main) {
+                    if (risky) {
+                        CallerOverlayManager.showScamAlert(
+                            context.applicationContext,
+                            "WhatsApp Safety Warning",
+                            "${model.e164} has spam/scam reports (${res?.statusLabel}). Proceed with caution."
+                        )
+                    } else {
+                        val digits = model.e164.removePrefix("+")
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$digits")).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        })
+                    }
+                    dismiss(context)
+                }
+            }
         }
 
         view.findViewById<Button>(R.id.btnPostClose).setOnClickListener { dismiss(context) }

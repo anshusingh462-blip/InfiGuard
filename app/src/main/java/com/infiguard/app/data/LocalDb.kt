@@ -12,6 +12,7 @@ import com.infiguard.app.fast.FastNumberIndex
 import com.infiguard.app.fast.FastPrefixGate
 import com.infiguard.app.screening.CallerSearchEngine
 import com.infiguard.app.screening.ProtectedServicesRegistry
+import com.infiguard.app.security.FamilyGuardianMesh
 import com.infiguard.app.profile.SignedCallerName
 import kotlinx.coroutines.*
 
@@ -32,6 +33,20 @@ data class LocalProfileEntity(
     val verifiedAt: Long?,
     val shareNamePublicly: Boolean,
     val updatedAt: Long
+)
+
+@Entity(tableName = "call_notes_local")
+data class CallNoteEntity(
+    @PrimaryKey val phoneE164: String,
+    val note: String,
+    val updatedAt: Long
+)
+
+@Entity(tableName = "local_whitelist")
+data class LocalWhitelistEntity(
+    @PrimaryKey val phoneE164: String,
+    val packedE164: Long,
+    val createdAt: Long
 )
 
 @Entity(tableName = "local_blocklist")
@@ -107,6 +122,8 @@ data class SyncOutboxEntity(
 )
 
 data class NameMeta(val ownerPubKey: String, val seq: Long)
+data class ScamCategoryStat(val category: String, val count: Int)
+data class SpamStats(val screenedCount: Int, val blockedCount: Int, val scansCount: Int)
 data class SyncedNameInfo(val displayName: String, val verifiedEmail: String?)
 
 @Dao
@@ -192,6 +209,52 @@ interface InfiGuardDao {
     @Query("DELETE FROM pending_approvals WHERE fromPubkey = :pk")
     suspend fun deletePendingApproval(pk: String)
 
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCallNote(item: CallNoteEntity)
+
+    @Query("SELECT note FROM call_notes_local WHERE phoneE164 = :e164 LIMIT 1")
+    suspend fun getCallNote(e164: String): String?
+
+    @Query("DELETE FROM call_notes_local")
+    suspend fun clearCallNotes()
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertWhitelist(item: LocalWhitelistEntity)
+
+    @Query("DELETE FROM local_whitelist WHERE phoneE164 = :e164")
+    suspend fun deleteWhitelist(e164: String)
+
+    @Query("SELECT packedE164 FROM local_whitelist")
+    suspend fun getAllWhitelistPacked(): List<Long>
+
+    @Query("SELECT * FROM local_whitelist")
+    suspend fun getAllWhitelist(): List<LocalWhitelistEntity>
+
+    @Query("SELECT * FROM call_notes_local")
+    suspend fun getAllCallNotes(): List<CallNoteEntity>
+
+    @Query("SELECT category, COUNT(*) AS count FROM peer_reports GROUP BY category ORDER BY count DESC LIMIT 5")
+    suspend fun getTopScamCategories(): List<ScamCategoryStat>
+
+    @Query("SELECT * FROM local_blocklist ORDER BY createdAt DESC")
+    suspend fun getAllBlocks(): List<LocalBlockEntity>
+
+    @Query("DELETE FROM local_blocklist WHERE packedE164 = :packed")
+    suspend fun deleteBlockByPacked(packed: Long)
+
+    @Query("DELETE FROM call_notes_local WHERE phoneE164 = :e164")
+    suspend fun deleteCallNote(e164: String)
+
+    @Query("SELECT COUNT(*) FROM call_history_local")
+    suspend fun countScreenedCalls(): Int
+
+    @Query("SELECT COUNT(*) FROM call_history_local WHERE verdict = 'AUTO_BLOCK' OR verdict = 'BLOCKED'")
+    suspend fun countBlockedCalls(): Int
+
+    @Query("DELETE FROM local_whitelist")
+    suspend fun clearWhitelist()
+
     @Query("UPDATE local_user_profile SET isPhoneVerified = 1, verifiedAt = :nowSec WHERE id = 1")
     suspend fun markProfileVerified(nowSec: Long)
 }
@@ -199,9 +262,10 @@ interface InfiGuardDao {
 @Database(
     entities = [
         LocalProfileEntity::class, LocalBlockEntity::class, PeerReportEntity::class,
-        SyncedCallerNameEntity::class, CommunityTagEntity::class, SyncOutboxEntity::class, CallHistoryEntity::class, PendingApprovalEntity::class
+        SyncedCallerNameEntity::class, CommunityTagEntity::class, SyncOutboxEntity::class, CallHistoryEntity::class, PendingApprovalEntity::class,
+        CallNoteEntity::class, LocalWhitelistEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class InfiGuardDatabase : RoomDatabase() {
@@ -214,6 +278,8 @@ object LocalDb {
     @Volatile var prefixGate: FastPrefixGate = FastPrefixGate()
         private set
     @Volatile var localBlockIndex: LongArray = LongArray(0)
+        private set
+    @Volatile var localWhitelistIndex: LongArray = LongArray(0)
         private set
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -290,6 +356,148 @@ object LocalDb {
     suspend fun clearLocalProfileAndInvalidateSim() {
         dao().clearProfile()
         dao().clearCallHistory()
+        dao().clearCallNotes()
+        dao().clearWhitelist()
+        localBlockIndex = LongArray(0)
+        localWhitelistIndex = LongArray(0)
+    }
+
+    suspend fun getCallNote(e164: String): String? = runCatching { dao().getCallNote(e164) }.getOrNull()
+
+    suspend fun saveCallNote(e164: String, note: String) {
+        val clean = note.trim().take(120)
+        if (clean.isNotEmpty()) {
+            dao().upsertCallNote(CallNoteEntity(e164, clean, System.currentTimeMillis() / 1000L))
+            CallerSearchEngine.invalidateHotCache(e164)
+        }
+    }
+
+    suspend fun isWhitelisted(e164: String): Boolean =
+        FastNumberIndex.contains(localWhitelistIndex, FastNumberIndex.packE164ToLong(e164))
+
+    suspend fun setWhitelisted(e164: String, allow: Boolean) {
+        if (allow) {
+            dao().insertWhitelist(LocalWhitelistEntity(e164, FastNumberIndex.packE164ToLong(e164), System.currentTimeMillis() / 1000L))
+        } else {
+            dao().deleteWhitelist(e164)
+        }
+        rebuildWhitelistIndex()
+        CallerSearchEngine.invalidateHotCache(e164)
+    }
+
+    suspend fun rebuildWhitelistIndex() {
+        localWhitelistIndex = dao().getAllWhitelistPacked().sorted().toLongArray()
+    }
+
+    fun getVaultSizeKb(context: Context): Long {
+        val dbFile = context.applicationContext.getDatabasePath("infiguard_vault.db")
+        val walFile = context.applicationContext.getDatabasePath("infiguard_vault.db-wal")
+        val bytes = (if (dbFile.exists()) dbFile.length() else 0L) + (if (walFile.exists()) walFile.length() else 0L)
+        return (bytes / 1024L).coerceAtLeast(1L)
+    }
+
+    suspend fun pruneExpiredCache() {
+        val cutoff = (System.currentTimeMillis() / 1000L) - 90L * 86_400L
+        pruneExpiredReports(cutoff)
+        rebuildPrefixGate()
+    }
+
+    suspend fun getBlockedNumbers(): List<String> =
+        runCatching { dao().getAllBlocks().map { "+${it.packedE164}" } }.getOrDefault(emptyList())
+
+    suspend fun unblockNumber(e164: String) {
+        val packed = FastNumberIndex.packE164ToLong(e164)
+        dao().deleteBlockByPacked(packed)
+        rebuildBlockIndex()
+        CallerSearchEngine.invalidateHotCache(e164)
+    }
+
+    suspend fun getAllWhitelistEntries(): List<String> =
+        runCatching { dao().getAllWhitelist().map { it.phoneE164 } }.getOrDefault(emptyList())
+
+    suspend fun getAllCallNoteEntries(): List<CallNoteEntity> =
+        runCatching { dao().getAllCallNotes() }.getOrDefault(emptyList())
+
+    suspend fun deleteCallNote(e164: String) {
+        dao().deleteCallNote(e164)
+        CallerSearchEngine.invalidateHotCache(e164)
+    }
+
+    fun incrementScanCounter(context: Context) {
+        val prefs = context.applicationContext.getSharedPreferences("infiguard_prefs", Context.MODE_PRIVATE)
+        val curr = prefs.getInt("scam_scans_count", 0)
+        prefs.edit().putInt("scam_scans_count", curr + 1).apply()
+    }
+
+    suspend fun getSpamStats(context: Context): SpamStats {
+        val screened = runCatching { dao().countScreenedCalls() }.getOrDefault(0)
+        val blockedHist = runCatching { dao().countBlockedCalls() }.getOrDefault(0)
+        val blockedList = localBlockIndex.size
+        val scans = context.applicationContext.getSharedPreferences("infiguard_prefs", Context.MODE_PRIVATE)
+            .getInt("scam_scans_count", 0)
+        return SpamStats(screened, maxOf(blockedHist, blockedList), scans)
+    }
+
+    suspend fun getTopScamWaves(): List<ScamCategoryStat> =
+        runCatching { dao().getTopScamCategories() }.getOrDefault(emptyList())
+
+    suspend fun exportPersonalVaultJson(): String {
+        val obj = org.json.JSONObject()
+        val blocks = org.json.JSONArray()
+        dao().getAllBlocks().forEach { b ->
+            blocks.put(org.json.JSONObject().apply {
+                put("hash", b.numberHash); put("packed", b.packedE164); put("ts", b.createdAt)
+            })
+        }
+        val vips = org.json.JSONArray()
+        dao().getAllWhitelist().forEach { w ->
+            vips.put(org.json.JSONObject().apply {
+                put("e164", w.phoneE164); put("packed", w.packedE164); put("ts", w.createdAt)
+            })
+        }
+        val notes = org.json.JSONArray()
+        dao().getAllCallNotes().forEach { n ->
+            notes.put(org.json.JSONObject().apply {
+                put("e164", n.phoneE164); put("note", n.note); put("ts", n.updatedAt)
+            })
+        }
+        obj.put("blocks", blocks)
+        obj.put("vips", vips)
+        obj.put("notes", notes)
+        return obj.toString()
+    }
+
+    suspend fun importPersonalVaultJson(jsonStr: String): Int {
+        val obj = org.json.JSONObject(jsonStr)
+        var count = 0
+        val blocks = obj.optJSONArray("blocks")
+        if (blocks != null) {
+            for (i in 0 until blocks.length()) {
+                val b = blocks.getJSONObject(i)
+                dao().insertBlock(LocalBlockEntity(b.getString("hash"), b.getLong("packed"), b.optLong("ts", 0L)))
+                count++
+            }
+        }
+        val vips = obj.optJSONArray("vips")
+        if (vips != null) {
+            for (i in 0 until vips.length()) {
+                val w = vips.getJSONObject(i)
+                dao().insertWhitelist(LocalWhitelistEntity(w.getString("e164"), w.getLong("packed"), w.optLong("ts", 0L)))
+                count++
+            }
+        }
+        val notes = obj.optJSONArray("notes")
+        if (notes != null) {
+            for (i in 0 until notes.length()) {
+                val n = notes.getJSONObject(i)
+                dao().upsertCallNote(CallNoteEntity(n.getString("e164"), n.getString("note"), n.optLong("ts", 0L)))
+                count++
+            }
+        }
+        rebuildBlockIndex()
+        rebuildWhitelistIndex()
+        CallerSearchEngine.invalidateHotCache()
+        return count
     }
     suspend fun logScreenedCall(e164: String, name: String, verdict: String, reason: String) {
         dao().insertCallHistory(CallHistoryEntity(phoneE164 = e164, displayName = name, verdict = verdict, reason = reason, timestampSec = System.currentTimeMillis() / 1000L))
@@ -371,7 +579,7 @@ object LocalDb {
     }
 
     fun queueGuardianAlertAsync(context: Context, reason: String, e164: String) {
-        ioScope.launch { /* Enqueue E2EE guardian alert when paired */ }
+        ioScope.launch { FamilyGuardianMesh.sendEncryptedAlertAsync(context.applicationContext, reason, e164) }
     }
 
     fun getLastSyncTimestamp(): Long =

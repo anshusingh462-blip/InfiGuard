@@ -69,16 +69,19 @@ object CallerSearchEngine {
 
             // 2. O(log N) packed Long binarySearch in L1 cache for blocklist & contacts
             val packed = FastNumberIndex.packE164ToLong(e164)
-            val isBlocked = FastNumberIndex.contains(LocalDb.localBlockIndex, packed)
+            val isWhitelisted = FastNumberIndex.contains(LocalDb.localWhitelistIndex, packed)
+            val isBlocked = !isWhitelisted && FastNumberIndex.contains(LocalDb.localBlockIndex, packed)
+            val circleInfo = TelecomCircleLookup.lookup(e164)
+            val savedNote = LocalDb.getCallNote(e164)
             val inContacts = FastNumberIndex.contains(ContactAllowlistCache.sortedIndex, packed)
 
             // 3. O(1) 128KB L2-cache FastPrefixGate check before hitting Argon2id + SQLCipher
             val maybeInDb = LocalDb.prefixGate.mightExist(e164)
             if (!maybeInDb && !isBlocked) {
-                val res = if (inContacts) {
-                    CallerSearchResult(e164, "Saved in Your Contacts", "Allowed (Saved Contact)", "Number: $e164 • In Contacts: Yes")
-                } else {
-                    CallerSearchResult(e164, "Unknown Number", "Not registered in InfiGuard directory", "Number: $e164 • Spam Reports: 0")
+                val res = when {
+                    isWhitelisted -> CallerSearchResult(e164, "VIP Whitelisted Caller", "Always Allowed (VIP)", listOfNotNull("Number: $e164", circleInfo, savedNote?.let { "Note: $it" }).joinToString(" • "))
+                    inContacts -> CallerSearchResult(e164, "Saved in Your Contacts", "Allowed (Saved Contact)", listOfNotNull("Number: $e164", circleInfo, savedNote?.let { "Note: $it" }).joinToString(" • "))
+                    else -> CallerSearchResult(e164, "Unknown Number", "Not registered in InfiGuard directory", listOfNotNull("Number: $e164", circleInfo, "Spam Reports: 0", savedNote?.let { "Note: $it" }).joinToString(" • "))
                 }
                 hotCache[e164] = CachedEntry(res, System.currentTimeMillis())
                 return listOf(res)
@@ -100,6 +103,7 @@ object CallerSearchEngine {
                 ?: if (isBlocked) "Blocked by You" else if (inContacts) "Saved in Your Contacts" else "Unknown Number"
 
             val status = when {
+                isWhitelisted -> "VIP Whitelisted (Always Allow)"
                 isBlocked -> "Auto-Blocked Locally"
                 verdict == CallVerdict.AUTO_BLOCK -> "High Spam Risk (${votes.size} peer reports)"
                 verdict == CallVerdict.WARN -> "Suspected Spam (${votes.size} peer reports)"
@@ -111,10 +115,12 @@ object CallerSearchEngine {
 
             val details = buildList {
                 add("Number: $e164")
+                add(circleInfo)
                 if (ownerInfo != null) add("Source: Decentralized Nostr Directory")
                 else if (commName != null) add("Source: Community Contact Tag")
                 if (inContacts) add("In Contacts: Yes")
                 add("Spam Reports: ${votes.size}")
+                if (!savedNote.isNullOrBlank()) add("Note: $savedNote")
             }.joinToString(" • ")
 
             val res = CallerSearchResult(e164, title, status, details)

@@ -9,7 +9,13 @@ import com.infiguard.app.crypto.SignedSpamReport
 import com.infiguard.app.data.CommunityTagEntity
 import com.infiguard.app.crypto.NumberHasher
 import com.infiguard.app.data.LocalDb
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import com.infiguard.app.R
 import com.infiguard.app.overlay.CallerOverlayManager
+import com.infiguard.app.security.FamilyGuardianMesh
 import com.infiguard.app.profile.ProfileNameSync
 import com.infiguard.app.profile.SignedCallerName
 import kotlinx.coroutines.CompletableDeferred
@@ -178,6 +184,57 @@ object NostrRelayPool {
                                         )
                                     }
                                 }
+                            }
+                        },
+                        onEose = {}
+                    )
+                )
+            }
+        }
+    }
+
+
+    @Volatile private var activeGuardianSubId: String? = null
+
+    fun subscribeGuardianAlerts(context: Context) {
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching {
+                val ownId = FamilyGuardianMesh.getOwnGuardianId(context.applicationContext)
+                warmUp()
+                val subId = "in-guard-$ownId".take(20)
+                if (activeGuardianSubId == subId) return@launch
+                activeGuardianSubId = subId
+
+                val nowSec = System.currentTimeMillis() / 1000L
+                val filter = JSONObject().apply {
+                    put("kinds", JSONArray(listOf(30078)))
+                    put("#t", JSONArray(listOf("infiguard-guardian")))
+                    put("#d", JSONArray(listOf(ownId)))
+                    put("since", nowSec - 86_400L)
+                }
+                sendQuery(
+                    subId = subId,
+                    filter = filter,
+                    sink = SubSink(
+                        onEvent = { ev ->
+                            val c = runCatching { JSONObject(ev.optString("content")) }.getOrNull() ?: return@SubSink
+                            if (c.optString("type") == "guardian_alert") {
+                                val alert = FamilyGuardianMesh.decryptAlert(context.applicationContext, c.optString("ct")) ?: return@SubSink
+                                val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                                val chId = "infiguard_guardian_alerts"
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                    nm.createNotificationChannel(
+                                        NotificationChannel(chId, "Family Guardian Alerts", NotificationManager.IMPORTANCE_HIGH)
+                                    )
+                                }
+                                val notif = NotificationCompat.Builder(context.applicationContext, chId)
+                                    .setSmallIcon(R.mipmap.ic_launcher)
+                                    .setContentTitle("Family Guardian Alert: ${alert.parentName}")
+                                    .setContentText("Blocked ${alert.maskedNumber} • ${alert.reason}")
+                                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                                    .setAutoCancel(true)
+                                    .build()
+                                nm.notify((alert.timestampSec % 10000L).toInt() + 2000, notif)
                             }
                         },
                         onEose = {}

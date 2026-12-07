@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.TypedValue
 import android.view.*
 import android.widget.Button
 import android.widget.TextView
@@ -43,9 +44,21 @@ object CallerOverlayManager {
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val view = LayoutInflater.from(context).inflate(R.layout.overlay_caller_card, null)
 
-        view.findViewById<TextView>(R.id.tvCallerName).text = displayName
-        view.findViewById<TextView>(R.id.tvCallerNumber).text = phoneE164
-        view.findViewById<TextView>(R.id.tvCallerSubtitle).text = subtitle
+        val seniorMode = context.applicationContext
+            .getSharedPreferences("infiguard_prefs", Context.MODE_PRIVATE)
+            .getBoolean("senior_mode", false)
+        val tvName = view.findViewById<TextView>(R.id.tvCallerName).apply {
+            text = displayName
+            if (seniorMode) setTextSize(TypedValue.COMPLEX_UNIT_SP, 25f)
+        }
+        val tvNum = view.findViewById<TextView>(R.id.tvCallerNumber).apply {
+            text = phoneE164
+            if (seniorMode) setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+        }
+        view.findViewById<TextView>(R.id.tvCallerSubtitle).apply {
+            text = subtitle
+            if (seniorMode) setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+        }
         view.setBackgroundResource(if (isWarning) R.drawable.bg_overlay_warn else R.drawable.bg_overlay_normal)
 
         val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

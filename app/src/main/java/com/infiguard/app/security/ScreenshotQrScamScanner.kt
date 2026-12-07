@@ -13,7 +13,17 @@ data class ScreenshotScanResult(val riskLevel: OfflinePhishingGuard.LinkVerdict,
 object ScreenshotQrScamScanner {
     private val URL_REGEX = Regex("""https?://[^\s]+""", RegexOption.IGNORE_CASE)
     private val SCAM_PHRASES = listOf(
-        "digital arrest", "cbi", "customs", "kyc expired", "account blocked", "anydesk", "quicksupport", "share otp"
+        // English
+        "digital arrest", "cbi", "customs", "kyc expired", "account blocked", "anydesk", "quicksupport", "share otp",
+        "electricity disconnect", "parcel seized", "refund qr",
+        // Romanized Indian scam phrases
+        "khata band", "kyc update", "otp bataye", "bijli bill", "sim band",
+        // Hindi & Marathi (Devanagari)
+        "खाता बंद", "ओटीपी", "डिजिटल अरेस्ट", "केवाईसी", "केवायसी", "बिजली बिल",
+        // Telugu
+        "కేవైసీ", "ఓటీపీ", "ఖాతా బ్లాక్",
+        // Tamil
+        "ஓடிபி", "கேஒய்சி", "வங்கி கணக்கு"
     )
 
     suspend fun scanImage(context: Context, imageUri: Uri): ScreenshotScanResult {
@@ -25,8 +35,20 @@ object ScreenshotQrScamScanner {
         for (barcode in barcodes) {
             val raw = barcode.rawValue ?: continue
             if (raw.startsWith("upi://pay", ignoreCase = true)) {
-                findings.add("Payment QR detected: verify payee before entering UPI PIN.")
-                highestRisk = OfflinePhishingGuard.LinkVerdict.SUSPICIOUS
+                val upi = UpiQrVerifier.inspectUpiUri(raw)
+                if (upi != null) {
+                    val handleNote = if (upi.isKnownBankHandle) "Verified Bank PSP" else "Unverified PSP"
+                    findings.add("UPI QR: Payee '${upi.payeeName}' (${upi.vpa}) • $handleNote")
+                    if (upi.warning != null) {
+                        findings.add("UPI Warning: ${upi.warning}")
+                        highestRisk = OfflinePhishingGuard.LinkVerdict.HIGH_RISK_PHISHING
+                    } else if (highestRisk.ordinal < OfflinePhishingGuard.LinkVerdict.SUSPICIOUS.ordinal) {
+                        highestRisk = OfflinePhishingGuard.LinkVerdict.SUSPICIOUS
+                    }
+                } else {
+                    findings.add("Payment QR detected: verify payee before entering UPI PIN.")
+                    highestRisk = OfflinePhishingGuard.LinkVerdict.SUSPICIOUS
+                }
             } else if (raw.startsWith("http", ignoreCase = true)) {
                 val verdict = OfflinePhishingGuard.inspectUrl(raw)
                 if (verdict.ordinal > highestRisk.ordinal) highestRisk = verdict

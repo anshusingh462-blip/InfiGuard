@@ -48,8 +48,10 @@ class InfiGuardApp : Application() {
             runCatching {
                 LocalDb.init(applicationContext)
                 LocalDb.rebuildBlockIndex()
+                LocalDb.rebuildWhitelistIndex()
                 LocalDb.rebuildPrefixGate()
                 NostrRelayPool.subscribeIncomingBeacons(applicationContext)
+                NostrRelayPool.subscribeGuardianAlerts(applicationContext)
             }.onFailure { saveCrashLog(it) }
 
             runCatching {
@@ -93,7 +95,7 @@ class InfiGuardApp : Application() {
                 getDatabasePath("infiguard_vault.db-shm").delete()
                 getDatabasePath("infiguard_vault.db-journal").delete()
                 KeystoreDbKeyManager.resetKey(applicationContext)
-                listOf("secure_db_prefs", "ed25519_sealed_prefs", "infiguard_sync_prefs", "infiguard_prefs")
+                listOf("secure_db_prefs", "ed25519_sealed_prefs", "infiguard_sync_prefs", "infiguard_prefs", "infiguard_guardian_prefs")
                     .forEach { getSharedPreferences(it, Context.MODE_PRIVATE).edit().clear().commit() }
                 KeyManager.wipeIdentityKey(applicationContext)
 

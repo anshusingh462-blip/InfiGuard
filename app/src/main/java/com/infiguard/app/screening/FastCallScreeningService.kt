@@ -72,7 +72,11 @@ class FastCallScreeningService : CallScreeningService() {
                             result.verdict == CallVerdict.WARN,
                             result.reason ?: "Not in directory"
                         )
-                        respondAllow(callDetails)
+                        if (result.silenceCall) {
+                            respondToCall(callDetails, CallResponse.Builder().setSilenceCall(true).build())
+                        } else {
+                            respondAllow(callDetails)
+                        }
                     }
                 }
             }
@@ -88,5 +92,5 @@ class FastCallScreeningService : CallScreeningService() {
         super.onDestroy()
     }
 
-    data class ScreenResult(val verdict: CallVerdict, val displayName: String?, val reason: String?)
+    data class ScreenResult(val verdict: CallVerdict, val displayName: String?, val reason: String?, val silenceCall: Boolean = false)
 }

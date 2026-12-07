@@ -30,6 +30,34 @@ object PolicySafeAdsManager {
     private var interstitialAd: InterstitialAd? = null
     private var rewardedAd: RewardedAd? = null
     private var lastInterstitialShownMs = 0L
+    private const val PREF_BOOST_UNTIL_MS = "ad_free_boost_until_ms"
+
+    fun isBoostActive(context: Context): Boolean {
+        val until = context.applicationContext
+            .getSharedPreferences("infiguard_prefs", Context.MODE_PRIVATE)
+            .getLong(PREF_BOOST_UNTIL_MS, 0L)
+        return System.currentTimeMillis() < until
+    }
+
+    fun getBoostRemainingText(context: Context): String? {
+        val until = context.applicationContext
+            .getSharedPreferences("infiguard_prefs", Context.MODE_PRIVATE)
+            .getLong(PREF_BOOST_UNTIL_MS, 0L)
+        val remMs = until - System.currentTimeMillis()
+        if (remMs <= 0L) return null
+        val hours = remMs / 3_600_000L
+        val mins = (remMs % 3_600_000L) / 60_000L
+        return "${hours}h ${mins}m left"
+    }
+
+    fun activate24HourBoost(context: Context) {
+        val until = System.currentTimeMillis() + 24L * 3_600_000L
+        context.applicationContext
+            .getSharedPreferences("infiguard_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putLong(PREF_BOOST_UNTIL_MS, until)
+            .commit()
+    }
 
     fun nonPersonalizedRequest(): AdRequest {
         val extras = Bundle().apply { putString("npa", "1") }
@@ -45,6 +73,7 @@ object PolicySafeAdsManager {
 
     // Policy-safe: only call after an explicit user action inside an Activity (cooldown >= 90s)
     fun showInterstitialIfReady(activity: Activity) {
+        if (isBoostActive(activity)) return
         val now = System.currentTimeMillis()
         if (now - lastInterstitialShownMs < 90_000L) return
         interstitialAd?.let { ad ->
