@@ -491,8 +491,9 @@ class NostrRelaySyncWorker(appContext: Context, params: WorkerParameters) : Coro
                 LocalDb.deleteOutboxByIds(outboxItems.map { it.id })
             }
 
-            LocalDb.pruneExpiredReports(nowSec - 180L * 86_400L)
+            LocalDb.pruneExpiredReports(nowSec - 90L * 86_400L)
             LocalDb.rebuildPrefixGate()
+            LocalDb.compressVaultLight()
             LocalDb.setLastSyncTimestamp(nowSec)
             totalReceived
         }

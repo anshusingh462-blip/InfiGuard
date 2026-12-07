@@ -200,6 +200,9 @@ interface InfiGuardDao {
     @Query("DELETE FROM call_history_local")
     suspend fun clearCallHistory()
 
+    @Query("DELETE FROM call_history_local WHERE id NOT IN (SELECT id FROM call_history_local ORDER BY timestampSec DESC LIMIT 300)")
+    suspend fun trimCallHistoryTo300()
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPendingApproval(item: PendingApprovalEntity)
 
@@ -318,6 +321,8 @@ object LocalDb {
                             // Use query() rather than execSQL() for PRAGMAs so sqlcipher-android never throws code 0
                             runCatching { db.query("PRAGMA synchronous=NORMAL;").close() }
                             runCatching { db.query("PRAGMA temp_store=MEMORY;").close() }
+                            runCatching { db.query("PRAGMA wal_autocheckpoint=50;").close() }
+                            runCatching { db.query("PRAGMA auto_vacuum=INCREMENTAL;").close() }
                         }
                     })
                     .build()
@@ -396,10 +401,26 @@ object LocalDb {
         return (bytes / 1024L).coerceAtLeast(1L)
     }
 
+    suspend fun compressVaultLight() {
+        runCatching {
+            dao().trimCallHistoryTo300()
+            val sqlDb = db?.openHelper?.writableDatabase ?: return
+            sqlDb.query("PRAGMA wal_checkpoint(TRUNCATE);").close()
+            sqlDb.query("PRAGMA incremental_vacuum(200);").close()
+        }
+    }
+
     suspend fun pruneExpiredCache() {
         val cutoff = (System.currentTimeMillis() / 1000L) - 90L * 86_400L
         pruneExpiredReports(cutoff)
+        dao().trimCallHistoryTo300()
         rebuildPrefixGate()
+        runCatching {
+            val sqlDb = db?.openHelper?.writableDatabase ?: return
+            sqlDb.query("PRAGMA wal_checkpoint(TRUNCATE);").close()
+            sqlDb.execSQL("VACUUM;")
+            sqlDb.query("PRAGMA wal_checkpoint(TRUNCATE);").close()
+        }
     }
 
     suspend fun getBlockedNumbers(): List<String> =

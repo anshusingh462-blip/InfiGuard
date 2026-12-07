@@ -16,6 +16,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -31,6 +32,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.work.OneTimeWorkRequestBuilder
@@ -695,6 +697,7 @@ class MainActivity : FragmentActivity() {
                 Scaffold(
                     bottomBar = {
                         Column {
+                            if (profileLoaded && isActivated) {
                             NavigationBar(containerColor = Color(0xFF0F172A)) {
                                 NavigationBarItem(
                                     selected = selectedTab == 0,
@@ -727,12 +730,17 @@ class MainActivity : FragmentActivity() {
                                     label = { Text("Profile", maxLines = 1) }
                                 )
                             }
-                            if (!boostActive) TestBannerAd()
+                            }
+                            if (profileLoaded && isActivated && !boostActive) TestBannerAd()
                         }
                     }
                 ) { innerPadding ->
                     Box(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
-                        when (selectedTab) {
+                        if (!profileLoaded) {
+                            CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                        } else {
+                        val effectiveTab = if (isActivated) selectedTab else 4
+                        when (effectiveTab) {
                             0 -> SearchHomeTab(
                                 isActivated = isActivated,
                                 spamStats = spamStats,
@@ -948,7 +956,7 @@ class MainActivity : FragmentActivity() {
                                         val elapsedMs = System.currentTimeMillis() - lastSyncMs
                                         if (lastSyncMs > 0L && elapsedMs < cooldownMs) {
                                             val daysLeft = ((cooldownMs - elapsedMs) / 86_400_000L).coerceAtLeast(1L)
-                                            statusBanner = "Contacts & directory sync runs once a month. Next sync in $daysLeft day(s)."
+                                            statusBanner = "Contacts & directory already synced recently."
                                         } else {
                                             showContactSyncConfirm = true
                                         }
@@ -989,6 +997,11 @@ class MainActivity : FragmentActivity() {
                                             savedProfile = null
                                             verifiedGoogleEmail = null
                                             recentCalls = emptyList()
+                                            boostActive = false
+                                            boostRemaining = null
+                                            seniorMode = false
+                                            scamWaves = emptyList()
+                                            spamStats = SpamStats(0, 0, 0)
                                             statusBanner = "All local profile data & SIM binding erased."
                                         } catch (t: Throwable) {
                                             statusBanner = "Delete error: ${t.javaClass.simpleName}: ${t.message}"
@@ -996,6 +1009,7 @@ class MainActivity : FragmentActivity() {
                                     }
                                 }
                             )
+                        }
                         }
                     }
                 }
@@ -1107,7 +1121,7 @@ fun SearchHomeTab(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                     Text(
                         if (boostActive) "24-Hour Ad-Free Boost Active" else "24-Hour Ad-Free Boost",
                         fontWeight = FontWeight.Bold,
@@ -1129,16 +1143,16 @@ fun SearchHomeTab(
         }
 
         Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-            Row(modifier = Modifier.fillMaxWidth().padding(14.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Row(modifier = Modifier.fillMaxWidth().padding(14.dp)) {
+                Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("${spamStats.screenedCount}", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                     Text("Screened", style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
                 }
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("${spamStats.blockedCount}", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = Color(0xFFEF4444))
                     Text("Blocked", style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
                 }
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("${spamStats.scansCount}", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = Color(0xFF34D399))
                     Text("Scam Scans", style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
                 }
@@ -1176,7 +1190,7 @@ fun ShieldControlsTab(
             if (subTab == 0) {
                 Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                     Row(modifier = Modifier.fillMaxWidth().padding(14.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                             Text("Strict Spam Block", fontWeight = FontWeight.SemiBold)
                             Text("Auto-block suspected spam & fake 1600 bank calls", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
                         }
@@ -1189,7 +1203,7 @@ fun ShieldControlsTab(
 
                 Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                     Row(modifier = Modifier.fillMaxWidth().padding(14.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                             Text("Quiet Hours (10 PM – 7 AM)", fontWeight = FontWeight.SemiBold)
                             Text("Silence unknown callers at night; VIPs & Contacts ring", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
                         }
@@ -1228,18 +1242,18 @@ fun ShieldControlsTab(
 
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(onClick = onRequestCallScreening, modifier = Modifier.weight(1f)) {
-                                    Text(if (hasCallShield) "✓ Call Shield" else "Call Shield")
+                                    Text(if (hasCallShield) "✓ Call Shield" else "Call Shield", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 Button(onClick = onRequestOverlay, modifier = Modifier.weight(1f)) {
-                                    Text(if (hasOverlay) "✓ Overlay" else "Overlay")
+                                    Text(if (hasOverlay) "✓ Overlay" else "Overlay", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(onClick = onRequestUssdGuard, modifier = Modifier.weight(1f)) {
-                                    Text(if (hasUssdRole) "✓ USSD Guard" else "USSD Guard")
+                                    Text(if (hasUssdRole) "✓ USSD Guard" else "USSD Guard", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 OutlinedButton(onClick = onRequestContacts, modifier = Modifier.weight(1f)) {
-                                    Text(if (hasContactsPerm) "✓ Contacts" else "Contacts")
+                                    Text(if (hasContactsPerm) "✓ Contacts" else "Contacts", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
@@ -1249,7 +1263,7 @@ fun ShieldControlsTab(
                 Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text("Regional Scam Waves", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            Text("Regional Scam Waves", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                             TextButton(onClick = {
                                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                     type = "text/plain"
@@ -1443,7 +1457,7 @@ fun ProfileAndSimTab(
 
                 if (sims.isNotEmpty()) {
                     Text("Select SIM to Bind:", style = MaterialTheme.typography.labelLarge)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         sims.forEachIndexed { idx, sim ->
                             FilterChip(selected = selectedSimIdx == idx, onClick = { selectedSimIdx = idx }, label = { Text(sim.carrierLabel) })
                         }
@@ -1483,15 +1497,14 @@ fun ProfileAndSimTab(
                     ((monthlyCooldownMs - syncElapsedMs) / 86_400_000L).coerceAtLeast(1L)
                 } else 0L
 
-                Button(
-                    onClick = { onRewardedBookSync(true) },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
-                ) {
-                    Text(
-                        if (daysUntilNextSync > 0L) "Contacts Synced (Next in ${daysUntilNextSync}d)"
-                        else "Sync Contacts & Directory (Once/Month)"
-                    )
+                if (daysUntilNextSync <= 0L) {
+                    Button(
+                        onClick = { onRewardedBookSync(true) },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
+                    ) {
+                        Text("Sync Contacts & Directory")
+                    }
                 }
             } else if (subTab == 1) {
                 Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
@@ -1526,7 +1539,7 @@ fun ProfileAndSimTab(
             } else {
                 Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                     Row(modifier = Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                             Text("Senior Shield Mode (Large Text)", fontWeight = FontWeight.SemiBold)
                             Text("Enlarges caller names and call pop-ups for easy reading", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
                         }
@@ -1539,13 +1552,18 @@ fun ProfileAndSimTab(
                         Text("Encrypted Vault & Lists", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                         val scopeVault = rememberCoroutineScope()
                         var vaultKb by remember { mutableStateOf(LocalDb.getVaultSizeKb(ctxProfile)) }
-                        Text("Vault Size: ${vaultKb} KB • Export/restore Blocklist, VIP & Notes.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
-                        TextButton(onClick = {
-                            scopeVault.launch(Dispatchers.IO) {
-                                LocalDb.pruneExpiredCache()
-                                vaultKb = LocalDb.getVaultSizeKb(ctxProfile)
-                            }
-                        }) { Text("Prune Expired Spam Cache") }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("Vault Size: ${vaultKb} KB", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                            OutlinedButton(
+                                onClick = {
+                                    scopeVault.launch(Dispatchers.IO) {
+                                        LocalDb.pruneExpiredCache()
+                                        vaultKb = LocalDb.getVaultSizeKb(ctxProfile)
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                            ) { Text("Compress & Prune", maxLines = 1) }
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = onExportBackup, modifier = Modifier.weight(1f)) { Text("Export") }
                             OutlinedButton(onClick = onImportBackup, modifier = Modifier.weight(1f)) { Text("Import") }
@@ -1590,9 +1608,16 @@ fun CallLogItemCard(call: CallHistoryEntity, onInspectCall: (String) -> Unit, se
             }
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(call.displayName, style = if (seniorMode) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        call.displayName,
+                        style = if (seniorMode) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
                     Surface(color = badgeColor.copy(alpha = 0.2f), shape = RoundedCornerShape(6.dp)) {
-                        Text(badgeLabel, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = badgeColor, fontWeight = FontWeight.Bold)
+                        Text(badgeLabel, maxLines = 1, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = badgeColor, fontWeight = FontWeight.Bold)
                     }
                 }
                 val formattedTime = remember(call.timestampSec) {
@@ -1640,9 +1665,23 @@ fun CallLogTab(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("Call Log & Screened Calls", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-            TextButton(onClick = onRefreshCalls) { Text("Refresh") }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Call Log & Screened Calls",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedButton(
+                onClick = onRefreshCalls,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+            ) {
+                Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Refresh", maxLines = 1)
+            }
         }
         Text("Tap any unknown number to watch a Rewarded Ad and search the decentralized directory.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

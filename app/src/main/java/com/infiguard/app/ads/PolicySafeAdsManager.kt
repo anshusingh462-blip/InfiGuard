@@ -10,8 +10,10 @@ import android.widget.Button as AndroidButton
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.google.ads.mediation.admob.AdMobAdapter
 import com.google.android.gms.ads.*
@@ -152,7 +154,7 @@ fun TestBannerAd(modifier: Modifier = Modifier) {
 @Composable
 fun PopupNativeAd(modifier: Modifier = Modifier) {
     AndroidView(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().padding(top = 6.dp, bottom = 4.dp),
         factory = { context ->
             val container = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
