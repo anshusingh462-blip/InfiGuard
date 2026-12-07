@@ -430,6 +430,10 @@ object LocalDb {
         val packed = FastNumberIndex.packE164ToLong(e164)
         dao().deleteBlockByPacked(packed)
         rebuildBlockIndex()
+        val hash = NumberHasher.hashE164(e164)
+        if (hash != null && dao().getPeerVotes(hash).isNotEmpty()) {
+            setWhitelisted(e164, true)
+        }
         CallerSearchEngine.invalidateHotCache(e164)
     }
 

@@ -51,6 +51,7 @@ import com.infiguard.app.data.SpamStats
 import com.infiguard.app.data.LocalDb
 import com.infiguard.app.data.LocalProfileEntity
 import com.infiguard.app.fast.ContactAllowlistCache
+import com.infiguard.app.fast.FastNumberIndex
 import com.infiguard.app.fast.FastPrefixGate
 import com.infiguard.app.profile.*
 import com.infiguard.app.consensus.CallVerdict
@@ -238,6 +239,31 @@ class MainActivity : FragmentActivity() {
                     }
                 }
 
+
+
+                val unblockWithRewardedAd: (String, () -> Unit) -> Unit = { targetNum, onUnblocked ->
+                    val runUnblock = {
+                        scope.launch(Dispatchers.IO) {
+                            LocalDb.unblockNumber(targetNum)
+                            withContext(Dispatchers.Main) {
+                                onUnblocked()
+                                statusBanner = "Unblocked $targetNum on your mobile only."
+                            }
+                        }
+                        Unit
+                    }
+                    if (PolicySafeAdsManager.isBoostActive(applicationContext)) {
+                        runUnblock()
+                    } else {
+                        PolicySafeAdsManager.showRewardedForDeepSync(
+                            activity = this@MainActivity,
+                            onRewardEarned = { runUnblock() },
+                            onAdDismissedWithoutReward = {
+                                statusBanner = "Complete the Rewarded Ad to unblock $targetNum on your device."
+                            }
+                        )
+                    }
+                }
 
                 val inspectUnknownNumberWithAd: (String) -> Unit = { phoneE164 ->
                     if (!isActivated) {
@@ -494,12 +520,13 @@ class MainActivity : FragmentActivity() {
                                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                             Text(num, style = MaterialTheme.typography.bodyMedium)
                                             TextButton(onClick = {
-                                                scope.launch(Dispatchers.IO) {
-                                                    LocalDb.unblockNumber(num)
-                                                    blockedNums = LocalDb.getBlockedNumbers()
-                                                    spamStats = LocalDb.getSpamStats(applicationContext)
+                                                unblockWithRewardedAd(num) {
+                                                    scope.launch(Dispatchers.IO) {
+                                                        blockedNums = LocalDb.getBlockedNumbers()
+                                                        spamStats = LocalDb.getSpamStats(applicationContext)
+                                                    }
                                                 }
-                                            }) { Text("Unblock") }
+                                            }) { Text("Unblock (Ad)") }
                                         }
                                     }
                                 }
@@ -907,6 +934,7 @@ class MainActivity : FragmentActivity() {
                                 seniorMode = seniorMode,
                                 boostActive = boostActive,
                                 onInspectCall = inspectUnknownNumberWithAd,
+                                onUnblockWithAd = unblockWithRewardedAd,
                                 onRequestCallLogPerm = { showContactsDisclosure = true },
                                 onRefreshCalls = {
                                     scope.launch { recentCalls = CallLogSyncHelper.loadMergedCallLog(applicationContext) }
@@ -1733,7 +1761,7 @@ fun ProfileAndSimTab(
 }
 
 @Composable
-fun CallLogItemCard(call: CallHistoryEntity, onInspectCall: (String) -> Unit, onDialNumber: (String) -> Unit = {}, seniorMode: Boolean = false, boostActive: Boolean = false) {
+fun CallLogItemCard(call: CallHistoryEntity, isLocallyBlocked: Boolean = false, onInspectCall: (String) -> Unit, onDialNumber: (String) -> Unit = {}, onToggleBlock: (String, Boolean) -> Unit = { _, _ -> }, seniorMode: Boolean = false, boostActive: Boolean = false) {
     val isUnknown = call.displayName.contains("Unknown", ignoreCase = true)
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
@@ -1784,8 +1812,12 @@ fun CallLogItemCard(call: CallHistoryEntity, onInspectCall: (String) -> Unit, on
                 IconButton(onClick = { onDialNumber(call.phoneE164) }) {
                     Icon(Icons.Rounded.Call, contentDescription = "Dial", tint = Color(0xFF10B981))
                 }
-                if (call.verdict != "AUTO_BLOCK") {
-                    IconButton(onClick = { LocalDb.addLocalBlockAsync(call.phoneE164) }) {
+                if (isLocallyBlocked) {
+                    TextButton(onClick = { onToggleBlock(call.phoneE164, false) }) {
+                        Text(if (boostActive) "Unblock" else "Unblock (Ad)", maxLines = 1)
+                    }
+                } else {
+                    IconButton(onClick = { onToggleBlock(call.phoneE164, true) }) {
                         Icon(Icons.Rounded.Block, contentDescription = "Block", tint = MaterialTheme.colorScheme.error)
                     }
                 }
@@ -1800,6 +1832,7 @@ fun CallLogTab(
     seniorMode: Boolean,
     boostActive: Boolean = false,
     onInspectCall: (String) -> Unit,
+    onUnblockWithAd: (String, () -> Unit) -> Unit,
     onRequestCallLogPerm: () -> Unit,
     onRefreshCalls: () -> Unit
 ) {
@@ -1807,9 +1840,16 @@ fun CallLogTab(
     val hasCallLogPerm = androidx.core.content.ContextCompat.checkSelfPermission(
         ctx, Manifest.permission.READ_CALL_LOG
     ) == PackageManager.PERMISSION_GRANTED
+    val scopeLog = rememberCoroutineScope()
     var subTab by remember { mutableIntStateOf(0) } // 0=Call Log, 1=Dialer
     var dialInput by remember { mutableStateOf("") }
-    var filterMode by remember { mutableIntStateOf(0) }
+    var filterMode by remember { mutableIntStateOf(0) } // 0=All, 1=Unknown, 2=Spam, 3=Blocked
+    var blockedNumbers by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    LaunchedEffect(recentCalls, filterMode, subTab) {
+        blockedNumbers = withContext(Dispatchers.IO) { LocalDb.getBlockedNumbers() }
+    }
+
     val filtered = remember(recentCalls, filterMode) {
         when (filterMode) {
             1 -> recentCalls.filter { it.displayName.contains("Unknown", ignoreCase = true) }
@@ -1848,28 +1888,85 @@ fun CallLogTab(
                     }
                 }
                 Text("Tap any unknown number to inspect caller details, or tap Dial to open in the InfiGuard Dialer.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     FilterChip(selected = filterMode == 0, onClick = { filterMode = 0 }, label = { Text("All (${recentCalls.size})") })
                     FilterChip(selected = filterMode == 1, onClick = { filterMode = 1 }, label = { Text("Unknown") })
                     FilterChip(selected = filterMode == 2, onClick = { filterMode = 2 }, label = { Text("Spam") })
+                    FilterChip(selected = filterMode == 3, onClick = { filterMode = 3 }, label = { Text("Blocked (${blockedNumbers.size})") })
                 }
                 if (!hasCallLogPerm) {
                     Button(onClick = onRequestCallLogPerm, modifier = Modifier.fillMaxWidth()) {
                         Text("Allow Phone Call Log Access")
                     }
                 }
-                if (filtered.isEmpty()) {
+                if (filterMode == 3) {
+                    if (blockedNumbers.isEmpty()) {
+                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                            Text("No blocked numbers yet.", modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                        }
+                    } else {
+                        blockedNumbers.forEach { num ->
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth().clickable { onInspectCall(num) }
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(num, style = if (seniorMode) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
+                                        Text("Blocked Locally • Tap to inspect", style = MaterialTheme.typography.bodySmall, color = Color(0xFFEF4444))
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            onUnblockWithAd(num) {
+                                                scopeLog.launch(Dispatchers.IO) {
+                                                    blockedNumbers = LocalDb.getBlockedNumbers()
+                                                }
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                    ) { Text(if (boostActive) "Unblock" else "Unblock (Ad)", maxLines = 1) }
+                                }
+                            }
+                        }
+                    }
+                } else if (filtered.isEmpty()) {
                     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                         Text("No matching calls logged yet. Allow Phone Call Log Access above or enable Call Shield on the Shield tab.", modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
                     }
                 } else {
                     filtered.forEach { call ->
+                        val isBlockedNow = blockedNumbers.contains(call.phoneE164) ||
+                            FastNumberIndex.contains(LocalDb.localBlockIndex, FastNumberIndex.packE164ToLong(call.phoneE164))
                         CallLogItemCard(
                             call = call,
+                            isLocallyBlocked = isBlockedNow,
                             onInspectCall = onInspectCall,
                             onDialNumber = { num ->
                                 dialInput = num
                                 subTab = 1
+                            },
+                            onToggleBlock = { num, shouldBlock ->
+                                if (shouldBlock) {
+                                    scopeLog.launch(Dispatchers.IO) {
+                                        LocalDb.addLocalBlockAsync(num)
+                                        kotlinx.coroutines.delay(120L)
+                                        blockedNumbers = LocalDb.getBlockedNumbers()
+                                    }
+                                } else {
+                                    onUnblockWithAd(num) {
+                                        scopeLog.launch(Dispatchers.IO) {
+                                            blockedNumbers = LocalDb.getBlockedNumbers()
+                                        }
+                                    }
+                                }
                             },
                             seniorMode = seniorMode,
                             boostActive = boostActive
