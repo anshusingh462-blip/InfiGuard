@@ -13,8 +13,8 @@ android {
         applicationId = "com.infiguard.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 16
-        versionName = "1.0.0.16"
+        versionCode = 17
+        versionName = "1.0.0.17"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
